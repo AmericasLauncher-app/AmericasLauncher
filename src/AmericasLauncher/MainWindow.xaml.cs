@@ -1,0 +1,3119 @@
+// SPDX-License-Identifier: GPL-2.0-only
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Navigation;
+using System.Windows.Threading;
+using AmericasLauncher.Controls;
+using AmericasLauncher.Models;
+using AmericasLauncher.Services;
+using Microsoft.Win32;
+
+namespace AmericasLauncher;
+
+public partial class MainWindow : Window
+{
+    private readonly ConfigService _configService = new();
+    private readonly RunnerService _runners = new();
+    private readonly LaunchService _launcher = new();
+    private readonly LauncherUpdateService _launcherUpdates = new();
+    private readonly PortStatusService _portStatus = new();
+    private readonly AppConfig _config;
+    private readonly IReadOnlyList<RunnerProfile> _profiles;
+    private readonly RunnerRegistry _runnerRegistry;
+    private readonly InstallationMatcher _installationMatcher;
+    private bool _portLoadedOnce;
+    private string? _latestReleaseUrl;
+    private LauncherUpdateResult? _latestUpdate;   // the newer release, when one was found
+
+    private Process? _runningProcess;
+    private GuardedGameJob? _guardedGame;
+    private Task<bool>? _gitAvailability;
+
+    // Non-null from the moment Launch is clicked  until the game has exited or was stopped.
+    private CancellationTokenSource? _launchCts;
+    private RunnerProfile? _launchProfile;
+    /// <summary>A profile install, build or source update is running.</summary>
+    private bool _runnerBusy;
+    private bool RunnerOperationInProgress => _runnerBusy || _launchCts != null;
+    /// <summary>Stop Game was clicked and the launch has not ended yet.</summary>
+    private bool _stopRequested;
+
+    internal MainWindow(RunnerStartup startup, IReadOnlyList<RunnerProfile> profiles, string[] args)
+    {
+        InitializeComponent();
+        InitializeUninstallTips();
+        ShowBuildCommit();
+        _runners.ConfirmReplaceLocalChanges = AskReplaceLocalChanges;
+        WireProgressSweep();
+
+        // 1600x900 by default, but never larger than the usable area of a smaller screen.
+        Width = Math.Min(1600, SystemParameters.WorkArea.Width);
+        Height = Math.Min(900, SystemParameters.WorkArea.Height);
+        BuildNvOtherSettings();
+
+        // The version always comes from the assembly (csproj / release tag), never from hard-coded text.
+        var version = LauncherUpdateService.CurrentVersionString;
+        Title = "Americas Launcher";
+        TitleBarText.Text = Title;
+        SidebarVersionText.Text = $"v{version}";
+        LauncherUpdateStatusText.Text = $"Current version: v{version}";
+
+        // A fresh install has no config file yet. An existing install already has one, so it skips the welcome setup.
+        var freshInstall = !File.Exists(Paths.ConfigFile) && !File.Exists(Paths.ConfigFile + ".bak");
+        _config = startup.Config;
+        if (_config.WelcomeSetupDone == null)
+        {
+            _config.WelcomeSetupDone = !freshInstall;
+            _configService.Save(_config);
+        }
+        ApplySidebarState(animate: false);
+        Loaded += (_, _) => StartSidebarGlow();
+        _configService.SaveFailed += ConfigSaveFailed;
+        StoragePaths = new(_config);
+        _runnerRegistry = new RunnerRegistry(profiles);
+        foreach (var card in _runnerRegistry.Cards)
+        {
+            card.IsFavorite = _config.FavoriteRunnerIds.Contains(card.RunnerId, StringComparer.OrdinalIgnoreCase);
+            if (_config.SeenNewTags.Contains(card.NewTagKey)) card.MarkSeen();
+        }
+        _cnfReleases = new CnfReleaseChecks(CnfInstallationFor, ReadCnfReleaseAsync);
+        _installationMatcher = new InstallationMatcher(_runnerRegistry);
+        _profiles = _runnerRegistry.ConfiguredProfiles;
+        _launchStore = startup.LaunchOptions;
+        _storage = new(_config, StoragePaths, _runnerRegistry, _launchStore, _sharedSaves, SaveRunners,
+            () => (VodkaDataHome(), RedirectedVodkaRoot(RuntimeVodkaProfile())));
+        _storage.ApplyLocations();
+        PreserveLegacyRunnerLocations();
+        _pageRunnerActions = CreatePageRunnerActions();
+        foreach (var id in RunnerIds.CustomSlots)
+        {
+            var customProfile = _runnerRegistry.FindProfile(id);
+            var url = CustomUrl(id);
+            if (customProfile != null && !string.IsNullOrWhiteSpace(url))
+                customProfile.GitUrl = url;
+            var (box, _) = CustomUi(id);
+            if (box != null) box.Text = url;
+        }
+
+        ApplyCustomRunnerNames();
+        MigrateAddedCustomRunners();
+        _selection.CurrentChanged += UpdateRunnerView;
+        InitializeLaunchGameCards();
+        RebuildOtherRunnersList(selectFirst: true);
+        SaveOtherRunnerSelection();
+        GameFolderBox.Text = _config.GameFolder;
+        GameExeBox.Text = _config.GameExe;
+        AutoUpdateToggle.IsChecked = _config.AutoUpdate;
+        LimitStartupChecksToggle.IsChecked = _config.LimitStartupChecks;
+        DiscordRpcToggle.IsChecked = _config.DiscordRpcEnabled;
+        DiscordRpcShowBuildToggle.IsChecked = _config.DiscordRpcShowBuild;
+
+        // Restore the saved launcher language and colour theme.
+        _languageInit = true;
+        Localizer.SetLanguage(_config.Language);
+        LanguageBox.SelectedValue = Localizer.Language;
+        _languageInit = false;
+
+        _themeInit = true;
+        ThemeService.Apply(_config.Theme);
+        ThemeService.ApplyWindowTheme(this);
+        ThemeBox.SelectedValue = ThemeService.Mode;
+        _themeInit = false;
+        ThemeService.ThemeChanged += OnThemeChanged;
+
+        // Interface size: a 4K TV at 300% Windows scaling has less room than the default window needs.
+        UiScaleSlider.Value = Math.Clamp(_config.UiScale, 50, 100);
+        StartMaximizedToggle.IsChecked = _config.StartMaximized;
+        ApplyUiScale(UiScaleSlider.Value);
+        Loaded += (_, _) => ClampWindowToScreen();
+        Localizer.Apply(this);
+        AutoUpdateToggle.Content = _config.AutoUpdate ? "Auto Update: ON" : "Auto Update: OFF";
+        DiscordRpcToggle.Content = _config.DiscordRpcEnabled ? "Discord RPC: ON" : "Discord RPC: OFF";
+        DiscordRpcShowBuildToggle.Content = _config.DiscordRpcShowBuild ? "Show Runners Name: ON" : "Show Runners Name: OFF";
+        DiscordRpcService.SetShowBuild(_config.DiscordRpcShowBuild);
+        DiscordRpcService.SetEnabled(_config.DiscordRpcEnabled);
+        InitializeDisplayRefreshSettings();
+        InitializeModLikes();
+        if (!_config.ReviewDefaultOff)
+        {
+            _config.ReviewBeforeBuild = false;   // Review Before Build now starts off for everyone
+            _config.ReviewDefaultOff = true;
+            _configService.Save(_config);
+        }
+        ReviewBeforeBuildToggle.IsChecked = _config.ReviewBeforeBuild;
+        ApplyReviewBeforeBuild();
+        SteamShowGameNameToggle.IsChecked = _config.SteamShowGameName;
+        SteamGameNameBox.Text = _config.SteamGameName;
+        SteamUpdateLabels();
+        FillSteamRunnerBox(installedOnly: false);   // the saved choice; the full list when the box opens
+        ControllerNavToggle.IsChecked = _config.EnableControllerNavigation;
+        LimitUsageWhilePlayingToggle.IsChecked = _config.LimitUsageWhilePlaying;
+        ApplyControllerNav();
+        InitControllerNavigation();
+        UpdateMissingPathsBanner();
+        UpdateCustomDirBoxes();
+        StartLogTimer();
+        Closed += (_, _) => DiscordRpcService.Shutdown();
+
+
+        Loaded += (_, _) => { LoadReleaseNotes(); UpdateOneClickState(); Localizer.ApplyAll(); };   // the launcher opens on Home
+        Loaded += (_, _) => SyncLmbGameDir();   // LMB reads its game folder from lmb.toml; refresh it from Settings (MainWindow.Lmb.cs)
+        Loaded += (_, _) => _ = SyncDarnerTagFromLogsAsync();   // Keep DarnerTag aligned with the actual verified darner.exe build (issue #1337)
+        if (_runnerRegistry.SkippedProfiles.Count > 0) Loaded += ShowSkippedRunnerProfiles;
+        ReadCommandLine(args);   // --play <runner> from a shortcut (MainWindow.CommandLine.cs)
+        Loaded += async (_, _) => await AutoCheckUpdateAsync();
+
+        Loaded += async (_, _) => await CheckAllRunnersHealthAsync();
+        Loaded += async (_, _) => await RunnerLogos.LoadAsync(_runnerRegistry.Cards);
+        Loaded += (_, _) => StartWelcomeIntroIfPending();   // MainWindow.Welcome.cs
+        Loaded += async (_, _) => await FindGameOnFirstStartAsync();
+        Loaded += (_, _) => UpdateTitleSection(HomeNavButton);
+        Loaded += (_, _) => UpdatePlayTimeViews();
+        Loaded += (_, _) => StartSaveBackupTimers();
+        Loaded += (_, _) => RefreshVimpState();   // Servers shows only once VI:MP is installed (MainWindow.Vimp.cs)
+        Activated += (_, _) => RefreshVimpState();   // ...also when it was installed from VI:MP's own launcher meanwhile
+        UpdateRunnerLegendAndButtons(SelectedProfile);
+
+        InitNewTags();
+
+        // Attached after the initial selection so it does not fire during setup.
+        OtherRunnersBox.PreviewMouseLeftButtonDown += OtherRunnersBox_CardClicked;
+        OtherRunnersBox.SelectionChanged += OtherRunnersSelectionChanged;
+        Loaded += async (_, _) => await RefreshVersionAsync();
+        Loaded += (_, _) => StartGameDetection();
+        Closing += (_, e) =>
+        {
+            // --close-on-start leaves a guarded session to the game (MainWindow.CommandLine.cs); a save operation still holds the launcher.
+            if ((_guardedGame == null || _closingOnStart) && !_autoSaveBusy) return;
+            e.Cancel = true;
+            LocBox.Show(_guardedGame != null ? "Close the game before closing the launcher. Its saves are still in use."
+                    : "Wait for the save operation to finish before closing the launcher.",
+                "Shared saves", MessageBoxButton.OK, MessageBoxImage.Information);
+        };
+        Closing += (_, _) => FlushLaunchOptionsSave();
+        Closing += (_, _) => PlayTimeCheckpoint();   // a runner still running: its time so far is kept
+        Closed += (_, _) => { ThemeService.ThemeChanged -= OnThemeChanged; StopPlayTracking(); };
+        StateChanged += (_, _) =>
+        {
+            UpdateWindowCaption();
+            // Leaving the maximized state: a window that started maximized skipped the Loaded
+            // clamp, so fit the restored window now or its resize corners land off-screen.
+            if (_wasMaximized && WindowState == WindowState.Normal) ClampRestoredWindow();
+            _wasMaximized = WindowState == WindowState.Maximized;
+        };
+        if (_config.StartMaximized)
+        {
+            WindowState = WindowState.Maximized;
+            UpdateWindowCaption();  // the window may not have a handle yet
+        }
+        ApplyStartWindowState();   // --minimized / --tray (MainWindow.Tray.cs)
+    }
+
+    private void UpdateWindowCaption()
+    {
+        var isMax = WindowState == WindowState.Maximized;
+        RootGrid.Margin = isMax ? new Thickness(7) : new Thickness(0);
+        MaxRestoreIcon.Data = Geometry.Parse(isMax ? "M0,2 H7 V9 H0 Z M2,2 V0 H9 V7 H7" : "M0,0 H9 V9 H0 Z");
+    }
+
+    private void StartMaximized_Changed(object sender, RoutedEventArgs e)
+    {
+        var enabled = StartMaximizedToggle.IsChecked == true;
+        if (_config.StartMaximized == enabled) return;
+        _config.StartMaximized = enabled;
+        _configService.Save(_config);
+    }
+
+    private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+
+    private void Maximize_Click(object sender, RoutedEventArgs e) =>
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+
+    private void Close_Click(object sender, RoutedEventArgs e) => Close();
+
+    private int _refreshCounter;
+
+    private void SetStatus(string text, string brushKey)
+    {
+        // The words stay neutral; the state's colour goes to the dot.
+        StatusText.Text = text;
+        StatusText.SetResourceReference(TextBlock.ForegroundProperty, "Text.Heading");
+        StatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, brushKey);
+        StatusDot.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    internal string? GamePathProblem() => GamePaths.Problem(_config.GameFolder, _config.GameExe);
+
+    // Two long paths often share a prefix. Show the file name and keep the full path available on hover.
+    private void UpdateMissingPathsBanner()
+    {
+        if (MissingPathsBanner == null || GamePathHint == null) return;
+        var problem = GamePathProblem();
+        MissingPathsText.Text = GamePathHint.Text = problem ?? "";
+        MissingPathsBanner.Visibility = GamePathHint.Visibility = problem == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void ShowGameSettings()
+    {
+        UpdateMissingPathsBanner();
+        UpdateGameSetupIndicators();
+        SettingsNavButton.IsChecked = true;
+        ShowSettingsCategory(GameSetupCard);
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => GameSetupCard.BringIntoView());
+    }
+
+    /// <summary>
+    /// A runner install needs the game folder and exe. Without them nothing is installed:
+    /// a styled dialog names what is missing and offers Settings (the status line
+    /// and the red banner say it too, but those are easy to miss from another page).
+    /// </summary>
+    private bool RequireGamePaths()
+    {
+        if (GamePathProblem() is not { } msg) return true;
+        UpdateMissingPathsBanner();
+        SetStatus(msg, "Status.Danger");
+        var win = NewDialog("Settings", 500, 210);
+        var open = new Button { Content = "Open Settings", Style = (Style)FindResource("PatriotBlueButton"), Padding = new Thickness(22, 8, 22, 8), IsDefault = true, Margin = new Thickness(0, 0, 8, 0) };
+        var cancel = new Button { Content = "Cancel", Style = (Style)FindResource("SecondaryButton"), Padding = new Thickness(18, 8, 18, 8), IsCancel = true };
+        open.Click += (_, _) => { win.Close(); ShowGameSettings(); };
+        cancel.Click += (_, _) => win.Close();
+        win.Content = DialogLayout(new UIElement[] { Txt(msg, 14, "Text.Heading") }, open, cancel);
+        win.ShowDialog();
+        return false;
+    }
+
+    // "both": a runner's recommended settings that name no graphics card (Vodka). "off" would skip them.
+    private string SelectedGpu => "both";
+
+    private string CustomUrl(string id)
+    {
+        var configured = id.ToLowerInvariant() switch
+        {
+            RunnerIds.Custom2 => _config.CustomRunner2GitUrl,
+            RunnerIds.Custom3 => _config.CustomRunner3GitUrl,
+            _ => _config.CustomRunnerGitUrl
+        };
+        // A repository in runners.json also counts as configured when there
+        // is no Settings override. Keep the box and the Launch card in sync.
+        return !string.IsNullOrWhiteSpace(configured) ? configured
+            : _profiles?.FirstOrDefault(profile => string.Equals(profile.Id, id, StringComparison.OrdinalIgnoreCase))?.GitUrl ?? "";
+    }
+
+    private void SetCustomUrl(string id, string url)
+    {
+        switch (id.ToLowerInvariant())
+        {
+            case RunnerIds.Custom2: _config.CustomRunner2GitUrl = url; break;
+            case RunnerIds.Custom3: _config.CustomRunner3GitUrl = url; break;
+            default: _config.CustomRunnerGitUrl = url; break;
+        }
+    }
+
+    private (System.Windows.Controls.TextBox? Box, System.Windows.Controls.TextBlock? Status) CustomUi(string id) => id.ToLowerInvariant() switch
+    {
+        RunnerIds.Custom2 => (CustomRunner2UrlBox, CustomRunner2UrlStatusText),
+        RunnerIds.Custom3 => (CustomRunner3UrlBox, CustomRunner3UrlStatusText),
+        _ => (CustomRunnerUrlBox, CustomRunnerUrlStatusText)
+    };
+
+    private void CustomRunnerUrlSave_Click(object sender, RoutedEventArgs e) =>
+        SaveCustomUrl((sender as FrameworkElement)?.Tag as string ?? RunnerIds.Custom);
+
+    private bool SaveCustomUrl(string id)
+    {
+        var (box, status) = CustomUi(id);
+        var url = CustomGitUrl.Normalize(box?.Text);
+        if (box != null && box.Text != url && url.Length > 0)
+            box.Text = url;
+
+        if (url != CustomUrl(id))
+        {
+            if (CustomRunnerInUse()) return false;
+            _config.InstalledVersions.Remove(id);
+        }
+        SetCustomUrl(id, url);
+        _configService.Save(_config);
+
+        var custom = _runnerRegistry.FindProfile(id);
+        if (custom != null && custom.GitUrl != url)
+        {
+            _customReleases.Invalidate(id);
+            custom.GitUrl = url;
+            custom.HealthState = RunnerHealthState.NotInstalled;
+            _ = RunnerLogos.LoadAsync(_runnerRegistry.Cards.Where(card => card.Profile == custom));
+        }
+
+        if (status != null)
+        {
+            status.Text = string.IsNullOrWhiteSpace(url)
+                ? "Cleared. This Custom Runner's buttons are disabled until a Git URL (GitHub, git.gtahub.st, or Radicle) is set."
+                : $"Saved: {url}";
+            status.SetResourceReference(TextBlock.ForegroundProperty, string.IsNullOrWhiteSpace(url) ? "Status.WarningVivid" : "Status.SuccessVivid");
+        }
+
+        UpdateRunnerLegendAndButtons(SelectedProfile);
+
+        // The health check (git ls-remote) that colours the card and gates its buttons only runs at
+        // startup or after Update Source / Build / Delete. Without this, a slot saved after an earlier
+        // failed check (e.g. the URL was empty before) stays red forever, even though it now builds fine.
+        if (custom != null) _ = CheckAllRunnersHealthAsync();
+        if (custom != null && SelectedProfile == custom) _ = RefreshVersionAsync();
+        return true;
+    }
+
+    private bool CustomRunnerInUse()
+    {
+        if (!RunnerOperationInProgress) return false;
+        LocBox.Show("Wait for the current operation or game to finish before changing a Custom Runner.",
+            "Custom Runner", MessageBoxButton.OK, MessageBoxImage.Information);
+        return true;
+    }
+
+    // The game accepts Series S or Series X. Vodka's Pro preset starts from Series X
+    // and applies extra settings separately. A shortcut can override the saved console once.
+    private string ConsoleModeFor(RunnerProfile profile)
+    {
+        if (!profile.Supports(RunnerCapability.ConsolePicker)) return "off";
+        if (CommandLineConsoleFor(profile) is { } requested) return requested;
+        return _config.ConsoleMode.GetValueOrDefault(profile.Definition.Id) is "x" or "pro" ? "x" : "s";
+    }
+
+    /// <summary>Shows the current page after the title, e.g. "Americas Launcher - CNF".</summary>
+    private RadioButton? _titleNav;
+
+    private void UpdateTitleSection(RadioButton? nav)
+    {
+        if (nav == null || TitleSectionText == null) return;
+        _titleNav = nav;
+        // A nav item is a bare TextBlock or a panel (icon, label, badge). A label with a badge beside it sits in an inner
+        // StackPanel; the icon outside it is not the name. Sub-pages also hold a monogram for the collapsed rail.
+        var row = nav.Content as Panel;
+        var names = row?.Children.OfType<StackPanel>().FirstOrDefault() ?? row;
+        var label = nav.Content is TextBlock only
+            ? only.Text
+            : names?.Children.OfType<TextBlock>().LastOrDefault(t => !Equals(t.Tag, "Monogram") && t.Text != "New")?.Text;
+        TitleSectionText.Text = string.IsNullOrWhiteSpace(label) ? "" : " - " + label;
+    }
+
+    private void SetUpdateIndicator(bool available)
+    {
+        var v = available ? Visibility.Visible : Visibility.Collapsed;
+        TitleUpdateText.Visibility = v;
+        SettingsUpdateDot.Visibility = v;
+    }
+
+    // ---- Darner page ----------------------------------------------------------------------------
+
+    private static bool IsDarnerProfile(RunnerProfile profile) => profile.Definition.Id == RunnerIds.Darner;
+
+    private const string DarnerSite = "https://git.gtahub.st";
+    private const string DarnerRepo = "TrustNo1/Darner";
+    private const string DarnerRepositoryUrl = $"{DarnerSite}/{DarnerRepo}";
+    private const string DarnerReleasesUrl = $"{DarnerRepositoryUrl}/releases";
+
+    // Install old always lists these three versions first, even offline. Their links are fixed here, the launcher does
+    // not read link.txt. Newest first.
+    private static readonly (string Tag, string Url)[] DarnerBundledVersions =
+    {
+        ("v2026.12.02.03-test", "https://fluxerusercontent.com/attachments/1577726860270252033/1577946068081967106/darner.v2026.12.02.03-test.exe?ex=6b12684b&is=6b1116cb&hm=75a25f5bbe40b3c149227a6da0a6f65ba9b86e64341d61d67762530418d35949"),
+        ("v2026.12.02.02", "https://fluxerusercontent.com/attachments/1577726860270252033/1577849534250221570/darner.exe?ex=6b120e63&is=6b10bce3&hm=f2d77843c1c20f774ebf99328861a0fe63fa9b736fe962e91cb0ec1a67468a43"),
+        ("v2026.12.02.01", "https://fluxerusercontent.com/attachments/1577726860270252033/1577736132261576705/darner.exe?ex=6b11a4c6&is=6b105346&hm=9b58ddccadfeb75327e40f28155650c1e674093461dfc9018423ca5d6406398f"),
+    };
+
+    /// <summary>Downloads: a large zip or exe on a slow connection needs minutes.</summary>
+    private static readonly System.Net.Http.HttpClient DownloadHttp = CreateHttp(TimeSpan.FromMinutes(15));
+
+    /// <summary>
+    /// Release and API checks: a small JSON answer. A server that stops answering fails within seconds instead of
+    /// leaving "Checking for updates..." and its disabled buttons on screen for the downloads' 15 minutes.
+    /// </summary>
+    private static readonly System.Net.Http.HttpClient ApiHttp = CreateHttp(TimeSpan.FromSeconds(20));
+
+    private static System.Net.Http.HttpClient CreateHttp(TimeSpan timeout)
+    {
+        // When the GitHub API's request limit is used up, the handler answers a release check from GitHub's release
+        // pages, and turns any other request into an error that says so.
+        var client = new System.Net.Http.HttpClient(new GitHubRateLimitHandler()) { Timeout = timeout };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("AmericasLauncher");
+        return client;
+    }
+
+    private bool _darnerBusy;
+    private bool _darnerRunning;
+    private bool _preloadOnce;   // the Preload shaders button: for the next launch only
+    private CancellationTokenSource? _darnerCts;
+    private Action<string>? _darnerSend;
+
+    private void UpdateDarnerState()
+    {
+        if (DarnerStatusText == null) return;
+        UpdateDarnerButtons();
+        SyncPageRunnerStates();   // its card on Other Runners
+    }
+
+    /// <summary>Darner's status line, pill and buttons. Also used by the Launch card, which has no sync of its own.</summary>
+    private void UpdateDarnerButtons()
+    {
+        if (DarnerStatusText == null) return;
+        var installed = DarnerInstalled;
+        if (!_darnerBusy)
+            DarnerStatusText.Text = installed
+                ? (string.IsNullOrEmpty(_config.DarnerTag) ? "Installed" : $"Installed: release {_config.DarnerTag}")
+                : "Not installed yet. Click Install.";
+        DarnerInstallButton.IsEnabled = !_darnerBusy && !_darnerRunning;
+        DarnerCheckButton.IsEnabled = !_darnerBusy && installed;
+        DarnerFramegenButton.IsEnabled = !_darnerBusy && !_darnerRunning && installed;
+        DarnerStopButton.IsEnabled = _darnerRunning;
+        DarnerPreloadButton.IsEnabled = !_darnerBusy && !_darnerRunning && installed;
+        DarnerRuntimeButton.IsEnabled = !_darnerBusy && !_darnerRunning && installed;
+        DarnerUninstallButton.Visibility = installed && _storage.CanRemoveFromCard(DarnerRemoval)
+            ? Visibility.Visible : Visibility.Collapsed;
+        DarnerUninstallButton.IsEnabled = !_darnerBusy && !_darnerRunning;
+        SetPagePill(DarnerPill, DarnerPillDot, DarnerLineDot, _darnerRunning, _darnerBusy, installed);
+    }
+
+    private void DarnerLog(string msg) => _runnerLogs.Get(RunnerIds.Darner).Write(msg);
+
+    /// <summary>Updates the saved Darner release tag when the installed executable is verified to be a different build.</summary>
+    private void ApplyDetectedDarnerTag(string tag, string expectedExe)
+    {
+        if (!DarnerBuildInfo.IsReleaseTag(tag)) return;
+        if (string.IsNullOrWhiteSpace(expectedExe) || !string.Equals(DarnerExe, expectedExe, StringComparison.OrdinalIgnoreCase)) return;
+        if (string.Equals(_config.DarnerTag, tag, StringComparison.OrdinalIgnoreCase)) return;
+        _config.DarnerTag = tag;
+        _configService.Save(_config);
+        UpdateDarnerState();
+        if (QuickPlayProfile != null && IsDarnerProfile(QuickPlayProfile))
+        {
+            _quickPlayUpdateReady = false;
+            UpdateOneClickState();
+        }
+    }
+
+    private static Task<string?> DetectDarnerTagFromLogsAsync(string exe) =>
+        Task.Run(() => DarnerBuildInfo.TryDetectFromLogs(exe, DarnerBuildInfo.LogDirectories(exe)));
+
+    private async Task SyncDarnerTagFromLogsAsync(bool allowWhileBusy = false)
+    {
+        if ((!allowWhileBusy && _darnerBusy) || !DarnerInstalled) return;
+        var exe = DarnerExe;
+        var detected = await DetectDarnerTagFromLogsAsync(exe);
+        if (detected != null && (allowWhileBusy || !_darnerBusy))
+            ApplyDetectedDarnerTag(detected, exe);
+    }
+
+    /// <summary>Reads a JSON answer of the Darner releases API (on the release host).</summary>
+    private static async Task<System.Text.Json.JsonElement> GetDarnerApiAsync(string path)
+    {
+        using var resp = await ApiHttp.GetAsync($"{DarnerSite}/api/v1/repos/{DarnerRepo}/{path}");
+        resp.EnsureSuccessStatusCode();
+        using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+        return doc.RootElement.Clone();
+    }
+
+    /// <summary>The download link of a release's darner.exe ("" when the release has none).</summary>
+    private static string DarnerAssetUrl(System.Text.Json.JsonElement release)
+    {
+        if (!release.TryGetProperty("assets", out var assets) || assets.ValueKind != System.Text.Json.JsonValueKind.Array) return "";
+        var fallback = "";
+        foreach (var asset in assets.EnumerateArray())
+        {
+            var name = JsonText(asset, "name");
+            var url = JsonText(asset, "browser_download_url");
+            if (string.Equals(name, "darner.exe", StringComparison.OrdinalIgnoreCase)) return url;
+            if (fallback.Length == 0 && name.StartsWith("darner", StringComparison.OrdinalIgnoreCase)
+                && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) fallback = url;
+        }
+        return fallback;
+    }
+
+    /// <summary>Install last / Check for updates: the newest release on the release host and its darner.exe.</summary>
+    private static async Task<(string Tag, string Url)> GetLatestDarnerAsync()
+    {
+        var release = await GetDarnerApiAsync("releases/latest");
+        var tag = JsonText(release, "tag_name");
+        var url = DarnerAssetUrl(release);
+        if (tag.Length == 0 || url.Length == 0)
+            throw new InvalidOperationException("the latest release has no darner.exe.");
+        return (tag, url);
+    }
+
+    /// <summary>
+    /// Install old: the three bundled versions first, then every other release with a darner.exe on the release host.
+    /// If the release host cannot be read, the bundled versions are still returned, with the reason in <paramref name="warning"/>.
+    /// </summary>
+    private static async Task<(List<(string Tag, string Url)> Versions, string? Warning)> GetDarnerLinksAsync()
+    {
+        var list = new List<(string Tag, string Url)>(DarnerBundledVersions);
+        string? warning = null;
+        var seen = new HashSet<string>(list.Select(v => v.Tag), StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var releases = await GetDarnerApiAsync("releases?limit=50");
+            if (releases.ValueKind == System.Text.Json.JsonValueKind.Array)
+                foreach (var release in releases.EnumerateArray())
+                {
+                    var tag = JsonText(release, "tag_name");
+                    var url = DarnerAssetUrl(release);
+                    if (tag.Length == 0 || url.Length == 0 || !seen.Add(tag)) continue;
+                    list.Add((tag, url));
+                }
+        }
+        catch (Exception ex)
+        {
+            warning = ex.Message;
+        }
+        return (list, warning);
+    }
+
+    private void DarnerInstall_Click(object sender, RoutedEventArgs e)
+    {
+        if (!RequireGamePaths()) return;
+        if (!DarnerInstalled && !ConfirmFirstInstallLocation(RunnerIds.Darner)) return;
+        DarnerInstallMenu.IsOpen = true;
+    }
+
+    private void DarnerGear_Click(object sender, RoutedEventArgs e) => DarnerGearMenu.IsOpen = true;
+
+    private async void DarnerInstallLast_Click(object sender, RoutedEventArgs e)
+    {
+        DarnerInstallMenu.IsOpen = false;
+        await DarnerInstallAsync(null, null);
+    }
+
+    private async void DarnerInstallOld_Click(object sender, RoutedEventArgs e)
+    {
+        DarnerInstallMenu.IsOpen = false;
+        await ShowDarnerOldReleasesAsync();
+    }
+
+    private bool IsRunnerDestination(string target)
+    {
+        var full = Path.GetFullPath(target);
+        return !new[] { _config.GameExe, Environment.ProcessPath }.Any(path =>
+            !string.IsNullOrWhiteSpace(path) && full.Equals(Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Why darner.exe cannot be saved in this folder, or null when it can. A drive root or an unwritable folder is refused.</summary>
+    private static string? DarnerFolderProblem(string folder)
+    {
+        var full = Path.GetFullPath(folder).TrimEnd('\\', '/');
+        if (full.Length == 0 || Path.GetPathRoot(Path.GetFullPath(folder)) is { } root && string.Equals(root.TrimEnd('\\', '/'), full, StringComparison.OrdinalIgnoreCase))
+            return "darner.exe cannot be saved in the top folder of a drive. Choose the folder that contains game_scarlett_master.exe (for example C:\\Games\\GTA VI\\game).";
+        try
+        {
+            var probe = Path.Combine(folder, $".darner-write-test-{Guid.NewGuid():N}.tmp");
+            using (File.Create(probe)) { }
+            File.Delete(probe);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return "The launcher cannot write to this folder, so darner.exe cannot be saved there. Choose another folder (for example, the game folder in your own user area, not Program Files or a drive root).\n\n" + ex.Message;
+        }
+    }
+
+    /// <summary>Downloads darner.exe into a folder the user picks. No tag = the newest release; else that release's file.</summary>
+    private async Task DarnerInstallAsync(string? releaseTag, string? downloadUrl)
+    {
+        if (_darnerBusy || _darnerRunning) return;
+
+        // Asked only the first time: later updates reuse the folder darner.exe was saved in.
+        string folder;
+        if (RunnerInstallPaths.TryGet(RunnerIds.Darner, out var chosenFolder))
+        {
+            folder = chosenFolder;
+        }
+        else if (!string.IsNullOrWhiteSpace(_config.DarnerFolder) && Directory.Exists(_config.DarnerFolder))
+        {
+            folder = SingleFileInstallFolder(RunnerIds.Darner, DarnerInstallFolder, "darner.exe");
+        }
+        else if (RunnerInstallPaths.HasSharedRoot)
+        {
+            folder = DarnerInstallFolder;
+        }
+        else
+        {
+            LocBox.Show(
+                "darner.exe must be downloaded into the folder where your game files and the game's exe are " +
+                "(the folder that contains game_scarlett_master.exe).\n\nNext, choose that folder.",
+                BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Information);
+
+            var dlg = new OpenFolderDialog
+            {
+                Title = Localizer.T("Choose the folder with your game files and exe"),
+                InitialDirectory = Directory.Exists(_config.GameFolder) ? _config.GameFolder : ""
+            };
+            if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FolderName)) return;
+            folder = dlg.FolderName;
+        }
+
+        // A drive root (C:\) or a folder the launcher cannot write to (Program Files, a protected folder) fails
+        // only after the download starts, with "Access to the path ... is denied". Refuse it before anything is downloaded.
+        try
+        {
+            FolderTransfer.CheckPath(folder);
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            LocBox.Show(ex.Message, BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var folderProblem = DarnerFolderProblem(folder);
+        if (folderProblem != null)
+        {
+            LocBox.Show(folderProblem, BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var target = Path.Combine(folder, "darner.exe");
+        var previous = (_config.DarnerFolder, _config.DarnerTag, _config.LauncherInstalledDarnerExe);
+        var firstInstall = !DarnerInstalled;
+        string? failure = null;
+        _darnerBusy = true;
+        UpdateDarnerState();
+        DarnerStatusText.Text = "Downloading darner.exe...";
+        DarnerLog(releaseTag == null
+            ? $"Downloading the newest darner.exe from {DarnerReleasesUrl} ..."
+            : $"Downloading darner.exe of release {releaseTag} from {DarnerReleasesUrl} ...");
+        try
+        {
+            var tag = releaseTag ?? "";
+            string exeUrl;
+            if (releaseTag == null)
+            {
+                // Install last: the tag and the download link come from link.txt.
+                var latest = await GetLatestDarnerAsync();
+                tag = latest.Tag;
+                exeUrl = latest.Url;
+            }
+            else
+            {
+                // Install old: only the darner.exe file of the chosen release (never a zip).
+                exeUrl = downloadUrl ?? $"{DarnerReleasesUrl}/download/{tag}/darner.exe";
+            }
+            var lastShown = DateTime.MinValue;
+            await RunnerExecutable.InstallAsync(DownloadHttp, exeUrl, target,
+                () => previous == (_config.DarnerFolder, _config.DarnerTag, _config.LauncherInstalledDarnerExe)
+                    && !_darnerRunning && IsRunnerDestination(target),
+                () =>
+                {
+                    (_config.DarnerFolder, _config.DarnerTag, _config.LauncherInstalledDarnerExe) = (folder, tag, target);
+                    try { _configService.SaveOrThrow(_config); }
+                    catch
+                    {
+                        (_config.DarnerFolder, _config.DarnerTag, _config.LauncherInstalledDarnerExe) = previous;
+                        throw;
+                    }
+                },
+                (done, total) =>
+                {
+                    if (DateTime.UtcNow - lastShown <= TimeSpan.FromMilliseconds(300)) return;
+                    lastShown = DateTime.UtcNow;
+                    DarnerStatusText.Text = total > 0
+                        ? $"Downloading darner.exe... {done * 100 / total}%"
+                        : $"Downloading darner.exe... {done / 1048576} MB";
+                }, verify: file => DownloadCheck.EnsureAsync(DownloadHttp, exeUrl, file));
+            DarnerLog($"Downloaded: {target}" + (tag.Length > 0 ? $" (release {tag})" : ""));
+        }
+        catch (Exception ex)
+        {
+            failure = "Install failed: " + ex.Message;
+            DarnerLog(failure);
+        }
+        finally
+        {
+            _darnerBusy = false;
+            UpdateDarnerState();
+            if (failure != null) DarnerStatusText.Text = failure;
+            else if (QuickPlayProfile != null && IsDarnerProfile(QuickPlayProfile))
+            {
+                _quickPlayUpdateReady = false;
+                UpdateOneClickState();
+            }
+        }
+        // The first download opens Runtime, so the DLSS, FSR and controller files can be fetched right away.
+        if (failure == null && firstInstall) ShowDarnerRuntimeDialog();
+    }
+
+    /// <summary>Gear > Check manually added exe: uses a darner.exe the user put in place, as if it had been downloaded.
+    /// Its release is found by its SHA-256 among all releases (asset digest or a hash in the release notes); when no
+    /// release has that hash, the version is "unknown".</summary>
+    private async void DarnerCheckManual_Click(object sender, RoutedEventArgs e)
+    {
+        DarnerGearMenu.IsOpen = false;
+        if (_darnerBusy || _darnerRunning)
+        {
+            LocBox.Show("Wait until darner has finished.", BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = Localizer.T("Choose the darner.exe you added yourself"),
+            Filter = "darner.exe|darner.exe",
+            InitialDirectory = Directory.Exists(DarnerInstallFolder) ? DarnerInstallFolder : ""
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        var path = dlg.FileName;
+        if (!string.Equals(Path.GetFileName(path), "darner.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            LocBox.Show("The file must be darner.exe.", BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        _darnerBusy = true;
+        UpdateDarnerState();
+        DarnerStatusText.Text = "Checking darner.exe against all releases...";
+        string tag = "unknown";
+        string? problem = null;
+        try
+        {
+            tag = await DetectDarnerTagFromLogsAsync(path) ?? "";
+            if (tag.Length == 0)
+            {
+                using var fs = File.OpenRead(path);
+                var hash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(fs)).ToLowerInvariant();
+                tag = await FindDarnerReleaseByHashAsync(hash) ?? "unknown";
+            }
+        }
+        catch (Exception ex)
+        {
+            problem = ex.Message;
+        }
+        finally
+        {
+            _darnerBusy = false;
+        }
+        if (problem != null)
+        {
+            LocBox.Show("Could not check the release page: " + problem, BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+            tag = "unknown";
+        }
+
+        _storage.UsePlayerFolder(RunnerIds.Darner, Path.GetDirectoryName(path)!);
+        _config.DarnerTag = tag;
+        _configService.Save(_config);
+        if (!File.Exists(Path.Combine(DarnerInstallFolder, "game_scarlett_master.exe")))
+            LocBox.Show("darner.exe is set. Note: game_scarlett_master.exe was not found in that folder; darner must be in the game's folder.",
+                BuiltInRunners.Darner.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+        UpdateDarnerState();
+    }
+
+    /// <summary>
+    /// The release tag whose darner.exe has this SHA-256: from the asset's digest ("sha256:&lt;hex&gt;") or a hash in the
+    /// release notes. Reads every page of the releases. Null when no release has it.
+    /// </summary>
+    private static async Task<string?> FindDarnerReleaseByHashAsync(string sha256)
+    {
+        for (var page = 1; page <= 50; page++)
+        {
+            var releases = await GetDarnerApiAsync($"releases?limit=50&page={page}");
+            if (releases.ValueKind != System.Text.Json.JsonValueKind.Array) break;
+            var count = 0;
+            foreach (var release in releases.EnumerateArray())
+            {
+                count++;
+                var tag = JsonText(release, "tag_name");
+                if (tag.Length == 0) continue;
+                if (release.TryGetProperty("assets", out var assets) && assets.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    foreach (var asset in assets.EnumerateArray())
+                    {
+                        var digest = JsonText(asset, "digest");
+                        if (digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                            && string.Equals(digest[7..], sha256, StringComparison.OrdinalIgnoreCase))
+                            return tag;
+                    }
+                if (JsonText(release, "body").Contains(sha256, StringComparison.OrdinalIgnoreCase)) return tag;
+            }
+            if (count < 50) break;
+        }
+        return null;
+    }
+
+    private async Task CheckDarnerAsync()
+    {
+        _darnerBusy = true;
+        UpdateDarnerState();
+        DarnerStatusText.Text = "Checking for updates...";
+        string message;
+        try
+        {
+            await SyncDarnerTagFromLogsAsync(allowWhileBusy: true);
+            var latest = (await GetLatestDarnerAsync()).Tag;
+            if (_runnerRegistry.FindProfile(RunnerIds.Darner) is { } darner)
+                UpdatePageRelease(darner, latest);
+            if (latest.Length == 0) message = "Could not read the latest release.";
+            else if (string.IsNullOrEmpty(_config.DarnerTag)) message = $"Latest release: {latest}. The installed version is unknown: click Install to update.";
+            else if (string.Equals(_config.DarnerTag, "unknown", StringComparison.OrdinalIgnoreCase)) message = $"The installed version is unknown. Latest release: {latest}. Click Install to get it.";
+            else if (string.Equals(latest, _config.DarnerTag, StringComparison.OrdinalIgnoreCase)) message = $"Up to date (release {latest}).";
+            else message = $"An update is available ({_config.DarnerTag} -> {latest}). Click Install to update.";
+        }
+        catch
+        {
+            message = "Could not check (offline?).";
+        }
+        _darnerBusy = false;
+        UpdateDarnerState();
+        DarnerStatusText.Text = message;
+    }
+
+    private async void DarnerFramegen_Click(object sender, RoutedEventArgs e)
+    {
+        if (!DarnerInstalled || _darnerRunning || BlockedByRunningGame()) return;
+        if (!BeginSharedPlay(BuiltInRunners.Darner)) return;
+        var exe = DarnerExe;
+        var cts = new CancellationTokenSource();
+        _darnerCts = cts;
+        _darnerRunning = true;
+        UpdateDarnerState();
+        DiscordRpcService.SetBuild(BuiltInRunners.Darner.Title);
+        PlayTimeStart(BuiltInRunners.Darner);
+        DarnerLog($"> {exe}");
+        HideRunProblem();
+        var diagnosis = new RunDiagnosis(Path.Combine(SingleFileWorkingFolder(exe), "game_scarlett_master.exe"));
+        // "Preload shaders" is for this start only.
+        var preload = _preloadOnce;
+        _preloadOnce = false;
+        if (preload)
+        {
+            DarnerLog("Preloading shaders first (DARNER_PRELOAD=1). This can take a while.");
+        }
+        var source = _runnerLogs.Get(RunnerIds.Darner);
+        void SetDarnerPrompt(string text) => Dispatcher.BeginInvoke(() => RunnerConsole.SetPromptFor(source, text));
+        string? lastShown = null;
+        try
+        {
+            void Line(string line)
+            {
+                DarnerLog(line);
+                diagnosis.Watch(line);
+                if (DarnerBuildInfo.TryParseBuildTag(TerminalText.StripControlSequences(line)) is { } detected)
+                    Dispatcher.BeginInvoke(() => ApplyDetectedDarnerTag(detected, exe));
+                lastShown = null;
+                SetDarnerPrompt("");
+            }
+            void Partial(string text)
+            {
+                var plain = TerminalText.StripControlSequences(text).Trim();
+                if (plain.Length == 0 || plain == lastShown) return;
+                lastShown = plain;
+                SetDarnerPrompt(plain);
+                Dispatcher.BeginInvoke(() => RunnerConsole.FocusInputFor(RunnerIds.Darner));
+            }
+            var code = await ProcessRunner.RunInteractiveAsync(
+                exe, "", SingleFileWorkingFolder(exe), Line,
+                send => { _darnerSend = send; },
+                cts.Token,
+                // Current Darner uses DARNER_PRELOAD. Keep the older name for Install old.
+                preload ? new Dictionary<string, string?> { ["DARNER_PRELOAD"] = "1", ["VICTORY_PRELOAD"] = "1" } : null,
+                partial: Partial);
+            DarnerLog($"darner.exe exited with code {code}.");
+
+            // Darner spawns native\darner.exe as the real game process and the wrapper exe may exit before it finishes.
+            // Track native\darner.exe so Stop, running status, Discord RPC, and PlayTime reflect the actual game session.
+            var nativeExe = Path.Combine(SingleFileWorkingFolder(exe), "native", "darner.exe");
+            if (!cts.IsCancellationRequested)
+            {
+                var foundNative = false;
+                for (var attempt = 0; attempt < 16 && !cts.IsCancellationRequested; attempt++)
+                {
+                    if (HasDarnerNativeProcess(nativeExe))
+                    {
+                        foundNative = true;
+                        break;
+                    }
+                    await Task.Delay(250, cts.Token);
+                }
+                if (foundNative)
+                {
+                    DarnerLog("Tracking native\\darner.exe...");
+                    while (!cts.IsCancellationRequested && HasDarnerNativeProcess(nativeExe))
+                        await Task.Delay(500, cts.Token);
+                    DarnerLog("native\\darner.exe exited.");
+                }
+            }
+
+            ShowRunProblem(diagnosis.Finish(code), DarnerLog);
+        }
+        catch (OperationCanceledException)
+        {
+            KillDarnerNativeProcesses(Path.Combine(SingleFileWorkingFolder(exe), "native", "darner.exe"));
+            DarnerLog("Stopped.");
+        }
+        catch (Exception ex)
+        {
+            DarnerLog("ERROR: " + ex.Message);
+        }
+        finally
+        {
+            _darnerSend = null;
+            _darnerCts = null;
+            cts.Dispose();
+            _darnerRunning = false;
+            SetDarnerPrompt("");
+            UpdateDarnerState();
+            DiscordRpcService.ClearBuild();
+            if (PlayTimeStop(RunnerIds.Darner) is { } played) DarnerLog(played);
+            LoadDarnerSettings();   // the first run creates the settings file
+        }
+    }
+
+    private void DarnerStop_Click(object sender, RoutedEventArgs e)
+    {
+        _darnerCts?.Cancel();
+        if (!string.IsNullOrWhiteSpace(DarnerExe))
+            KillDarnerNativeProcesses(Path.Combine(SingleFileWorkingFolder(DarnerExe), "native", "darner.exe"));
+    }
+
+    private static bool HasDarnerNativeProcess(string nativeExe)
+    {
+        var procs = FindDarnerNativeProcesses(nativeExe);
+        var any = procs.Count > 0;
+        foreach (var proc in procs) proc.Dispose();
+        return any;
+    }
+
+    private static List<Process> FindDarnerNativeProcesses(string nativeExe)
+    {
+        var matches = new List<Process>();
+        if (string.IsNullOrWhiteSpace(nativeExe)) return matches;
+        string fullTarget;
+        try { fullTarget = Path.GetFullPath(nativeExe); }
+        catch { return matches; }
+
+        Process[] procs;
+        try { procs = Process.GetProcessesByName("darner"); }
+        catch { return matches; }
+
+        foreach (var proc in procs)
+        {
+            try
+            {
+                if (proc.HasExited) { proc.Dispose(); continue; }
+                var file = proc.MainModule?.FileName;
+                if (file != null && string.Equals(Path.GetFullPath(file), fullTarget, StringComparison.OrdinalIgnoreCase))
+                    matches.Add(proc);
+                else
+                    proc.Dispose();
+            }
+            catch
+            {
+                proc.Dispose();
+            }
+        }
+        return matches;
+    }
+
+    private static void KillDarnerNativeProcesses(string nativeExe)
+    {
+        foreach (var proc in FindDarnerNativeProcesses(nativeExe))
+        {
+            try
+            {
+                if (!proc.HasExited) proc.Kill(entireProcessTree: true);
+            }
+            catch { }
+            finally { proc.Dispose(); }
+        }
+    }
+
+    // ---- Darner: DLSS settings (the game's own settings file) -----------------------------------
+
+    /// <summary>The Series S scene size each DLSS mode saves as (DLAA's 1080 is not supported on Series S; it is shown disabled).</summary>
+    private static readonly (string Size, string Mode)[] NvSeriesSModes =
+        { ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance") };
+
+    private bool _nvLoading;
+    private bool _nvDirty;
+
+    /// <summary>
+    /// The file the game's F1 menu saves to, found the way darner.exe finds it: DARNER_MENU_FILE,
+    /// else DARNER_HOME (or the older VICTORY_HOME), else %LOCALAPPDATA%\darner.
+    /// </summary>
+    private static string NvSettingsPath()
+    {
+        string? Env(string name) => Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : null;
+        if (Env("DARNER_MENU_FILE") is { } file) return file;
+        var home = Env("DARNER_HOME") ?? Env("VICTORY_HOME")
+            ?? Path.Combine(Env("LOCALAPPDATA") ?? "", "darner");
+        return Path.Combine(home, "darner-settings.txt");
+    }
+
+    private string _nvFileStamp = "";
+    private DispatcherTimer? _nvWatchTimer;
+
+    /// <summary>Changes when the settings file is created or saved by the game (or by anything else).</summary>
+    private static string NvSettingsStamp()
+    {
+        var path = NvSettingsPath();
+        return File.Exists(path) ? path + "|" + File.GetLastWriteTimeUtc(path).Ticks : "";
+    }
+
+    /// <summary>While the Darner page is open, reloads the settings whenever the file appears or changes.</summary>
+    private void NvWatchSettingsFile()
+    {
+        if (_nvWatchTimer != null) return;
+        _nvWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _nvWatchTimer.Tick += (_, _) =>
+        {
+            if (DarnerNavButton.IsChecked != true || _nvLoading || _nvDirty) return;
+            if (NvSettingsStamp() != _nvFileStamp) LoadDarnerSettings();
+        };
+        _nvWatchTimer.Start();
+    }
+
+    /// <summary>KEY=value lines of the file (the last one of a key wins); a missing file is empty.</summary>
+    private static Dictionary<string, string> NvReadSettings()
+    {
+        var d = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            var path = NvSettingsPath();
+            if (!File.Exists(path)) return d;
+            foreach (var line in File.ReadAllLines(path))
+            {
+                var i = line.IndexOf('=');
+                if (i <= 0) continue;
+                var key = line[..i].Trim();
+                if (key.StartsWith("DARNER_", StringComparison.Ordinal)) d[key] = line[(i + 1)..].Trim();
+            }
+        }
+        catch { /* unreadable: the defaults are shown */ }
+        return d;
+    }
+
+    private static string NvSelectedTag(System.Windows.Controls.ComboBox box) =>
+        (box.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Tag as string ?? "";
+
+    private static void NvSelectTag(System.Windows.Controls.ComboBox box, string tag, string fallback)
+    {
+        foreach (var o in box.Items)
+            if (o is System.Windows.Controls.ComboBoxItem it && string.Equals(it.Tag as string, tag, StringComparison.Ordinal))
+            {
+                box.SelectedItem = it;
+                return;
+            }
+        if (tag != fallback) NvSelectTag(box, fallback, fallback);
+    }
+
+    private static string NvSizeForMode(string mode) =>
+        NvSeriesSModes.FirstOrDefault(m => m.Mode == mode).Size ?? "720";
+
+    /// <summary>Shows what the settings file holds (the game's own defaults for what it does not hold).</summary>
+    private void LoadDarnerSettings()
+    {
+        if (NvDlssBox == null) return;
+        NvWatchSettingsFile();
+        _nvFileStamp = NvSettingsStamp();
+        // The file is created by the game's first run: without it the settings stay locked.
+        var exists = File.Exists(NvSettingsPath());
+        NvSettingsBody.IsEnabled = exists;
+        NvSettingsLockText.Visibility = exists ? Visibility.Collapsed : Visibility.Visible;
+        if (!exists) { NvSettingsStatus.Text = ""; return; }
+        if (_nvDirty) return;
+        var d = NvReadSettings();
+        string Get(string key, string def) => d.TryGetValue(key, out var v) ? v : def;
+
+        _nvLoading = true;
+        try
+        {
+            var dlss = Get("DARNER_MENU_DLSS", "quality");
+            NvSelectTag(NvDlssBox, dlss, "quality");
+            NvSelectTag(NvXInputBox, dlss, "quality");
+            var fg = Get("DARNER_MENU_FRAMEGEN", "0");
+            NvSelectTag(NvFramegenBox, fg == "1" ? "2" : fg, "0");   // "1" is from an older file: 2x
+            NvSelectTag(NvFgTypeBox, Get("DARNER_MENU_FG_TYPE", "auto"), "auto");
+            NvSelectTag(NvFpsBox, Get("DARNER_MENU_FPS", "1000"), "1000");
+            NvSelectTag(NvReflexBox, Get("DARNER_REFLEX", ""), "");
+            NvSelectTag(NvConsoleBox, Get("DARNER_MENU_CONSOLE", "series-x"), "series-x");
+            NvSelectTag(NvXResBox, Get("DARNER_MENU_RES", "1440"), "1440");
+            NvSelectTag(NvAspectBox, Get("DARNER_ASPECT", ""), "");
+            NvSelectTag(NvSResBox, dlss, "quality");   // Series S input is the DLSS mode too
+            NvSelectTag(NvSOutBox, Get("DARNER_MENU_S_OUT", ""), "");
+            NvSelectTag(NvModelBox, Get("DARNER_DLSS_PRESET", ""), "");
+            NvSelectTag(NvTexQualityBox, Get("DARNER_TEXTURE_QUALITY", "full"), "full");
+            NvMfgCheck.IsChecked = Get("DARNER_MFG_UNLOCKER", "") == "1";
+            NvFpsLineCheck.IsChecked = Get("DARNER_FPS_LINE", "1") != "0";
+            NvPanelCheck.IsChecked = Get("DARNER_PANEL", "0") == "1";
+            NvFullscreenCheck.IsChecked = Get("DARNER_FULLSCREEN", "") == "1";
+            NvMouseCheck.IsChecked = Get("DARNER_MOUSE_CAPTURE", "") == "1";
+            NvMnkCheck.IsChecked = Get("DARNER_MNK", "") == "1";
+            LoadNvOther(d);
+            NvUpdatePictureRows();
+            UpdateUpscaleInfo();
+        }
+        finally { _nvLoading = false; }
+        NvSettingsStatus.Text = "Loaded from " + NvSettingsPath();
+    }
+
+    private void NvSettingsExpander_Expanded(object sender, RoutedEventArgs e) => LoadDarnerSettings();
+
+    /// <summary>The default mouse and keyboard keys (bindings.ini); the game's F1 > KEY BINDINGS changes them.</summary>
+    private void NvKeybinds_Click(object sender, RoutedEventArgs e)
+    {
+        new KeybindsWindow(Path.GetDirectoryName(NvSettingsPath()) ?? "") { Owner = this }.ShowDialog();
+    }
+
+    // ---- Darner: "Other settings" (the rest of the game's F1 menu) ---------------------------------
+
+    private readonly Dictionary<string, FrameworkElement> _nvOtherControls = new();
+
+    /// <summary>Builds the controls of every F1 menu setting that has no control of its own above.</summary>
+    private void BuildNvOtherSettings()
+    {
+        foreach (var group in NvOtherSettings.All.GroupBy(d => d.Group))
+        {
+            NvOtherPanel.Children.Add(ThemeBrushes.Bind(new System.Windows.Controls.TextBlock
+            {
+                Text = group.Key,
+                FontSize = 13,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 8, 0, 8)
+            }, System.Windows.Controls.TextBlock.ForegroundProperty, "Text.Primary"));
+            var wrap = new System.Windows.Controls.WrapPanel();
+            foreach (var def in group) wrap.Children.Add(BuildNvOtherRow(def));
+            NvOtherPanel.Children.Add(wrap);
+        }
+    }
+
+    private static bool NvIsSwitch(NvOtherSetting def) =>
+        !def.IsText && def.Values.Length == 2 &&
+        def.Values.Any(v => v.Label == "On") && def.Values.Any(v => v.Label == "Off");
+
+    private FrameworkElement BuildNvOtherRow(NvOtherSetting def)
+    {
+        if (NvIsSwitch(def))
+        {
+            var box = new System.Windows.Controls.CheckBox
+            {
+                Content = def.Label,
+                ToolTip = def.Hint,
+                Width = 270,
+                Margin = new Thickness(0, 0, 24, 10),
+                FontSize = 13
+            };
+            box.Checked += NvSetting_Changed;
+            box.Unchecked += NvSetting_Changed;
+            _nvOtherControls[def.Key] = box;
+            return box;
+        }
+
+        var panel = new System.Windows.Controls.StackPanel { Margin = new Thickness(0, 0, 24, 12), Width = 270 };
+        panel.Children.Add(ThemeBrushes.Bind(new System.Windows.Controls.TextBlock
+        {
+            Text = def.Label.ToUpperInvariant(),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 4),
+            ToolTip = def.Hint
+        }, System.Windows.Controls.TextBlock.ForegroundProperty, "Text.Muted"));
+
+        if (def.IsText)
+        {
+            var text = new System.Windows.Controls.TextBox
+            {
+                Width = 260,
+                FlowDirection = FlowDirection.LeftToRight,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                ToolTip = def.Hint,
+                FontSize = 13
+            };
+            if (TryFindResource("ModernTextBox") is Style textStyle) text.Style = textStyle;
+            text.TextChanged += (_, _) => { if (!_nvLoading && IsLoaded) _nvDirty = true; };
+            _nvOtherControls[def.Key] = text;
+            panel.Children.Add(text);
+            return panel;
+        }
+
+        var combo = new System.Windows.Controls.ComboBox { Width = 260, HorizontalAlignment = HorizontalAlignment.Left, ToolTip = def.Hint };
+        if (TryFindResource("ModernComboBox") is Style comboStyle) combo.Style = comboStyle;
+        foreach (var (value, label) in def.Values)
+            combo.Items.Add(new System.Windows.Controls.ComboBoxItem { Tag = value, Content = label });
+        combo.SelectedIndex = 0;
+        combo.SelectionChanged += NvSetting_Changed;
+        _nvOtherControls[def.Key] = combo;
+        panel.Children.Add(combo);
+        return panel;
+    }
+
+    /// <summary>Shows what the settings file holds for the other settings (the game's own default for what it does not hold).</summary>
+    private void LoadNvOther(Dictionary<string, string> file)
+    {
+        foreach (var def in NvOtherSettings.All)
+        {
+            if (!_nvOtherControls.TryGetValue(def.Key, out var control)) continue;
+            var value = file.TryGetValue(def.Key, out var v) ? v : def.Default;
+            // The game's own reading: water light is on unless "0"; an empty shadow lift is 0.
+            if (def.Key == "DARNER_WATER_LIGHT" && value != "0") value = "";
+            if (def.Key == "DARNER_SHADOW_LIFT" && value == "") value = "0";
+
+            switch (control)
+            {
+                case System.Windows.Controls.CheckBox box:
+                    box.IsChecked = value == def.Values.First(x => x.Label == "On").Value;
+                    break;
+                case System.Windows.Controls.TextBox text:
+                    text.Text = value;
+                    break;
+                case System.Windows.Controls.ComboBox combo:
+                    NvSelectTag(combo, value, def.Default);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The key / value / game-default triples of the other settings, for the settings file.</summary>
+    private IEnumerable<(string Key, string Value, string Default)> NvOtherWanted()
+    {
+        foreach (var def in NvOtherSettings.All)
+        {
+            if (!_nvOtherControls.TryGetValue(def.Key, out var control)) continue;
+            string value = control switch
+            {
+                System.Windows.Controls.CheckBox box =>
+                    def.Values.First(x => x.Label == (box.IsChecked == true ? "On" : "Off")).Value,
+                System.Windows.Controls.TextBox text =>
+                    text.Text.Replace("\r", "").Replace("\n", "").Trim(),
+                System.Windows.Controls.ComboBox combo => NvSelectedTag(combo),
+                _ => def.Default
+            };
+            yield return (def.Key, value, def.Default);
+        }
+    }
+
+    private void NvUpdatePictureRows()
+    {
+        var s = NvSelectedTag(NvConsoleBox) == "series-s";
+        NvSResRow.Visibility = s ? Visibility.Visible : Visibility.Collapsed;
+        NvSOutRow.Visibility = s ? Visibility.Visible : Visibility.Collapsed;
+        NvXInputRow.Visibility = s ? Visibility.Collapsed : Visibility.Visible;
+        NvXResRow.Visibility = s ? Visibility.Collapsed : Visibility.Visible;
+        NvAspectRow.Visibility = s ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void NvSetting_Changed(object sender, RoutedEventArgs e)
+    {
+        UpdateUpscaleInfo();
+        if (!_nvLoading && IsLoaded) _nvDirty = true;
+    }
+
+    /// <summary>On Series S the picture size and the DLSS mode are one setting: DLSS sets the size, the size sets DLSS.</summary>
+    private void NvDlss_Changed(object sender, RoutedEventArgs e)
+    {
+        UpdateUpscaleInfo();
+        if (_nvLoading || !IsLoaded) return;   // (also skips the events of InitializeComponent)
+        _nvDirty = true;
+        var dlss = NvSelectedTag(NvDlssBox);
+        _nvLoading = true;
+        try
+        {
+            NvSelectTag(NvXInputBox, dlss, "quality");   // Series X input follows the DLSS mode
+            if (NvSelectedTag(NvConsoleBox) == "series-s")
+                NvSelectTag(NvSResBox, dlss, "quality");
+        }
+        finally { _nvLoading = false; }
+        UpdateUpscaleInfo();
+    }
+
+    /// <summary>Series X input: picking it sets the DLSS mode, as the Series S picture does.</summary>
+    private void NvXInput_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_nvLoading || !IsLoaded) return;
+        _nvDirty = true;
+        if (NvSelectedTag(NvConsoleBox) == "series-s") return;
+        _nvLoading = true;
+        try { NvSelectTag(NvDlssBox, NvSelectedTag(NvXInputBox), "quality"); }
+        finally { _nvLoading = false; }
+        UpdateUpscaleInfo();
+    }
+
+    /// <summary>Series S input: picking it sets the DLSS mode, as the Series X input does.</summary>
+    private void NvSRes_Changed(object sender, RoutedEventArgs e)
+    {
+        UpdateUpscaleInfo();
+        if (_nvLoading || !IsLoaded) return;   // (also skips the events of InitializeComponent)
+        _nvDirty = true;
+        if (NvSelectedTag(NvConsoleBox) != "series-s") return;
+        _nvLoading = true;
+        try { NvSelectTag(NvDlssBox, NvSelectedTag(NvSResBox), "quality"); }
+        finally { _nvLoading = false; }
+        UpdateUpscaleInfo();
+    }
+
+    private void NvConsole_Changed(object sender, RoutedEventArgs e)
+    {
+        UpdateUpscaleInfo();
+        if (_nvLoading || !IsLoaded) return;   // (also skips the events of InitializeComponent)
+        _nvDirty = true;
+        NvUpdatePictureRows();
+    }
+
+    /// <summary>Writes the settings above into darner-settings.txt; every other line of the file stays as it is.</summary>
+    private void NvSaveSettings_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dlss = NvSelectedTag(NvDlssBox);
+            var series = NvSelectedTag(NvConsoleBox);
+            // (key, value, the value the game assumes when the key is missing: then a missing key stays missing)
+            var wanted = new List<(string Key, string Value, string Default)>
+            {
+                ("DARNER_MENU_DLSS", dlss, "quality"),
+                ("DARNER_MENU_FRAMEGEN", NvSelectedTag(NvFramegenBox), "0"),
+                ("DARNER_MENU_FG_TYPE", NvSelectedTag(NvFgTypeBox), "auto"),
+                ("DARNER_MFG_UNLOCKER", NvMfgCheck.IsChecked == true ? "1" : "", ""),
+                ("DARNER_MENU_FPS", NvSelectedTag(NvFpsBox), "1000"),
+                ("DARNER_REFLEX", NvSelectedTag(NvReflexBox), ""),
+                ("DARNER_FPS_LINE", NvFpsLineCheck.IsChecked == true ? "1" : "0", "1"),
+                ("DARNER_PANEL", NvPanelCheck.IsChecked == true ? "1" : "0", "0"),
+                ("DARNER_FULLSCREEN", NvFullscreenCheck.IsChecked == true ? "1" : "", ""),
+                ("DARNER_MOUSE_CAPTURE", NvMouseCheck.IsChecked == true ? "1" : "", ""),
+                ("DARNER_MNK", NvMnkCheck.IsChecked == true ? "1" : "", ""),
+                ("DARNER_MENU_CONSOLE", series, "series-x"),
+                ("DARNER_DLSS_PRESET", NvSelectedTag(NvModelBox), ""),
+                ("DARNER_TEXTURE_QUALITY", NvSelectedTag(NvTexQualityBox), "full")
+            };
+            if (series == "series-s")
+            {
+                wanted.Add(("DARNER_MENU_S_RES", NvSizeForMode(dlss), NvSizeForMode(dlss)));
+                wanted.Add(("DARNER_MENU_S_OUT", NvSelectedTag(NvSOutBox), ""));
+            }
+            else
+            {
+                wanted.Add(("DARNER_MENU_RES", NvSelectedTag(NvXResBox), "1440"));
+                wanted.Add(("DARNER_ASPECT", NvSelectedTag(NvAspectBox), ""));
+            }
+
+            wanted.AddRange(NvOtherWanted());
+
+            var path = NvWriteSettings(wanted);
+            _nvDirty = false;
+            NvSettingsStatus.Text = "Saved. Applies at the next start of darner.exe.";
+            DarnerLog("Settings saved to " + path);
+        }
+        catch (Exception ex)
+        {
+            NvSettingsStatus.Text = "Could not save: " + ex.Message;
+        }
+    }
+
+    private static string NvWriteSettings(IEnumerable<(string Key, string Value, string Default)> wanted)
+    {
+        var path = NvSettingsPath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
+
+        foreach (var (key, value, def) in wanted)
+        {
+            var found = false;
+            for (var i = 0; i < lines.Count; i++)
+            {
+                var eq = lines[i].IndexOf('=');
+                if (eq <= 0 || lines[i][..eq].Trim() != key) continue;
+                lines[i] = key + "=" + value;
+                found = true;
+            }
+            if (!found && value != def) lines.Add(key + "=" + value);
+        }
+        if (lines.Count == 0 || !lines.Any(l => l.Trim().Length > 0))
+            lines.Insert(0, "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).");
+
+        File.WriteAllText(path, string.Join("\r\n", lines) + "\r\n", new System.Text.UTF8Encoding(false));
+        return path;
+    }
+
+    // Release Notes: see MainWindow.ReleaseNotes.cs
+
+    private async void Nav_Checked(object sender, RoutedEventArgs e)
+    {
+        UpdateTitleSection(sender as RadioButton);
+        if (RunnerView == null || ReleaseNotesView == null || PortStatusView == null || SettingsView == null || DarnerView == null || HomeView == null || SaveView == null || ModsView == null) return;
+        FlushLaunchOptionsSave();   // an edit made just before leaving Settings is saved
+        HomeView.Visibility = HomeNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (HomeNavButton.IsChecked == true) UpdateOneClickState();
+        ReleaseNotesView.Visibility = ReleaseNotesNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (ReleaseNotesNavButton.IsChecked == true) { LoadReleaseNotes(); _ = FetchAvailableReleaseAsync(); }
+        SaveView.Visibility = SaveNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (SaveNavButton.IsChecked == true) { RefreshSavePage(); RefreshBogdySavePage(); RefreshRdnaSavePage(); RefreshVodkaSavePage(); RefreshLmbSavePage(); _ = RefreshAutoSaveListAsync(); }
+        ModsView.Visibility = ModsNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (SaveNavButton.IsChecked == true && SaveBackupsTab.IsChecked == true) _ = RefreshSaveBackupPageAsync();
+        if (ModsNavButton.IsChecked != true && PortwatchHost?.Content is Controls.PortwatchBrowser browser) browser.Close();
+        RuntimeView.Visibility = RuntimeNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (RuntimeNavButton.IsChecked == true) RefreshRunnersPage();
+        MapsView.Visibility = MapsNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (MapsNavButton.IsChecked == true) OnMapsPageOpened();
+        if (ModsNavButton.IsChecked == true) { RefreshModsPage(); RefreshVictoryModsPage(); _ = RefreshModLikesFromServerAsync(force: false); }
+        if (ModsNavButton.IsChecked == true && ModsServersTab.IsChecked == true) _ = OpenServersPageAsync();   // VI:MP's servers, a tab of Mods
+        if (SaveNavButton.IsChecked == true || ModsNavButton.IsChecked == true) RefreshCnfPaths();
+        DarnerView.Visibility = DarnerNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (DarnerNavButton.IsChecked == true) { UpdateDarnerState(); LoadDarnerSettings(); }
+        SyncRunnerNavigation();
+        PortStatusView.Visibility = PortStatusNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        SettingsView.Visibility = SettingsNavButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        if (Localizer.Translating) Localizer.ApplyAll();
+
+        if (PortStatusNavButton.IsChecked == true && !_portLoadedOnce)
+        {
+            _portLoadedOnce = true;
+            await LoadPortStatusAsync();
+        }
+
+        if (SettingsNavButton.IsChecked == true)
+        {
+            UpdateMissingPathsBanner();
+            UpdateGameSetupIndicators();
+            LoadLaunchOptionsEditor();
+            await RefreshStorageAsync();
+        }
+    }
+
+    // Settings > Launch Options: the runner shown in the editor and its variable rows. Changes save automatically.
+    private readonly LaunchOptionsStore _launchStore;
+    private RunnerProfile? _launchOptionsRunner;   // the runner whose rows the editor shows
+    private RunnerProfile? _launchOptionsTarget;   // set by a card's gear: show this one next
+    private readonly System.Collections.ObjectModel.ObservableCollection<EnvVarRow> _envRows = new();
+    private bool _loadingLaunchOptions;
+    private DispatcherTimer? _launchOptionsSaveTimer;
+
+    /// <summary>
+    /// Fills the runner dropdown with the installed runners and shows one runner's settings: the one already
+    /// shown if it is still installed, else the selection on Other Runners, else the first installed one.
+    /// </summary>
+    private void LoadLaunchOptionsEditor()
+    {
+        FlushLaunchOptionsSave();
+        LaunchEnvRows.ItemsSource = _envRows;
+
+        // Larp-AMD is a CNF package, but its launch options (env rows) go to the game like any other runner's.
+        bool UsesLaunchOptionsEditor(RunnerProfile profile) =>
+            profile.Id == RunnerIds.Lmb
+            || ((profile.Definition.Cnf == null || profile.Definition.Cnf == CnfRunner.Amd)
+                && (DedicatedActionsFor(profile) == null || profile.Id is RunnerIds.Suspect or RunnerIds.Tequila));
+
+        var installed = ActiveExecutableProfiles.Where(RunnerInstalled).ToList();
+        if (_runnerRegistry.FindProfile(RunnerIds.Suspect) is { } suspect
+            && SuspectPackage.ExePathFor(SuspectIsNative) != null
+            && installed.All(p => p.Id != RunnerIds.Suspect))
+            installed.Add(suspect);
+        if (_runnerRegistry.FindProfile(RunnerIds.Tequila) is { } tequila
+            && TequilaService.IsInstalled
+            && installed.All(p => p.Id != RunnerIds.Tequila))
+            installed.Add(tequila);
+        if (LmbService.IsInstalled && installed.All(p => p.Id != RunnerIds.Lmb))
+            installed.Add(new RunnerProfile { Id = RunnerIds.Lmb });
+        var requested = _launchOptionsTarget;
+        _launchOptionsTarget = null;
+        // Quick Play and a card's settings button can both target an uninstalled runner.
+        if (requested != null && UsesLaunchOptionsEditor(requested) && installed.All(profile => profile.Id != requested.Id))
+            installed.Add(requested);
+        var target = installed.FirstOrDefault(profile => profile.Id == requested?.Id)
+                     ?? installed.FirstOrDefault(profile => profile.Id == _launchOptionsRunner?.Id)
+                     ?? installed.FirstOrDefault(profile => profile.Id == _selection.OtherRunnersCard?.RunnerId)
+                     ?? installed.FirstOrDefault();
+
+        _loadingLaunchOptions = true;
+        LaunchOptionsRunnerBox.ItemsSource = installed;
+        LaunchOptionsRunnerBox.SelectedItem = target;
+        _loadingLaunchOptions = false;
+
+        var enabled = target != null;
+        LaunchOptionsRunnerBox.IsEnabled = LaunchOptionsArgsBox.IsEnabled = enabled;
+        AddEnvRowButton.IsEnabled = PasteEnvListButton.IsEnabled = RemoveAllEnvRowsButton.IsEnabled = enabled;
+
+        if (target == null)
+        {
+            _launchOptionsRunner = null;
+            _loadingLaunchOptions = true;
+            ClearEnvRows();
+            LaunchOptionsArgsBox.Text = "";
+            _loadingLaunchOptions = false;
+            UpdateEnvRowsEmptyText();
+            SetLaunchOptionsStatus("No runners are installed yet. Install one on the Launch page first.", "Text.StatusIdle");
+            return;
+        }
+
+        ShowLaunchOptions(target);
+    }
+
+    /// <summary>Loads one runner's saved launch options into the editor.</summary>
+    private void ShowLaunchOptions(RunnerProfile profile)
+    {
+        _launchOptionsRunner = profile;
+        var options = _launchStore.Get(profile.Id);
+
+        _loadingLaunchOptions = true;
+        ClearEnvRows();
+        if (options != null)
+            foreach (var (name, value) in options.Env) AddEnvRow(name, value);
+        LaunchOptionsArgsBox.Text = options?.ExtraArgs ?? "";
+        _loadingLaunchOptions = false;
+
+        UpdateEnvRowsEmptyText();
+        if (_launchStore.LoadProblem is { } problem)
+            SetLaunchOptionsStatus(problem, "Status.WarningVivid");
+        else
+            SetLaunchOptionsStatus(DescribeLaunchOptions(options), "Text.StatusIdle");
+    }
+
+    /// <summary>Profile cards open launch options or custom settings. CNF and LMB keep settings in their own panels.</summary>
+    private void OpenRunnerSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button { Tag: RunnerCard card }) return;
+        e.Handled = true;
+        if (card.Profile is { } profile) OpenRunnerSettings(profile);
+        else if (card.Cnf is { } runner && TryOpenCnfCard(runner)) CnfGear_Click(sender, e);
+        else if (card.IsLmb) SelectLmbRunner();
+    }
+
+    /// <summary>The gear on the Launch banner: the same as the gear on the selected runner's card.</summary>
+    private void RunnerGear_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedProfile is not { } profile) return;
+        // Vodka family: the gear offers Use Pre-Settings and Launch options
+        if (profile.Supports(RunnerCapability.VodkaSettings)) { RunnerGearMenu.IsOpen = true; return; }
+        OpenRunnerSettings(profile);
+    }
+
+    private void RunnerGearPreSettings_Click(object sender, RoutedEventArgs e)
+    {
+        RunnerGearMenu.IsOpen = false;
+        VodkaPreSettings_Click(sender, e);
+    }
+
+    private void RunnerGearLaunchOptions_Click(object sender, RoutedEventArgs e)
+    {
+        RunnerGearMenu.IsOpen = false;
+        if (SelectedProfile is { } profile) OpenRunnerSettings(profile);
+    }
+
+    private void OpenRunnerSettings(RunnerProfile profile)
+    {
+        if (profile.IsCustom)
+        {
+            ShowRunnerSettingsPopup(profile, finishSetup: false);   // name, GitHub URL and Remove
+            return;
+        }
+        if (DedicatedActionsFor(profile) is { } actions)
+        {
+            actions.OpenSettings(profile);
+            return;
+        }
+
+        if (!RunnerInstalled(profile))
+        {
+            _runnerLogs.Get(profile.Id).Write("Install the runner before setting launch options.");
+            return;
+        }
+
+        FlushLaunchOptionsSave();
+        _launchOptionsTarget = profile;   // the editor switches to it when it next loads
+
+        if (SettingsNavButton.IsChecked == true) LoadLaunchOptionsEditor();
+        else SettingsNavButton.IsChecked = true;   // Nav_Checked loads the editor
+        ShowSettingsCategory(RunnerSettingsExpander);
+        RunnerSettingsExpander.IsExpanded = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => LaunchOptionsCard.BringIntoView());
+    }
+
+    private void LaunchOptionsRunner_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_loadingLaunchOptions || LaunchOptionsRunnerBox.SelectedItem is not RunnerProfile profile) return;
+        if (profile.Id == _launchOptionsRunner?.Id) return;
+        FlushLaunchOptionsSave();   // the previous runner's last edit is saved before switching
+        ShowLaunchOptions(profile);
+    }
+
+    private EnvVarRow AddEnvRow(string name = "", string value = "")
+    {
+        var row = new EnvVarRow { Name = name, Value = value };
+        row.PropertyChanged += EnvRow_PropertyChanged;
+        _envRows.Add(row);
+        UpdateEnvRowsEmptyText();
+        return row;
+    }
+
+    private void ClearEnvRows()
+    {
+        foreach (var row in _envRows) row.PropertyChanged -= EnvRow_PropertyChanged;
+        _envRows.Clear();
+    }
+
+    private void UpdateEnvRowsEmptyText()
+    {
+        var empty = _envRows.Count == 0;
+        LaunchEnvEmptyText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        LaunchEnvHeader.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void EnvRow_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(EnvVarRow.Name) or nameof(EnvVarRow.Value)) ScheduleLaunchOptionsSave();
+    }
+
+    private void LaunchOptionsArgs_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e) =>
+        ScheduleLaunchOptionsSave();
+
+    private void AddEnvRow_Click(object sender, RoutedEventArgs e) => AddEnvRow();
+
+    private void RemoveEnvRow_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button { Tag: EnvVarRow row }) return;
+        row.PropertyChanged -= EnvRow_PropertyChanged;
+        _envRows.Remove(row);
+        UpdateEnvRowsEmptyText();
+        ScheduleLaunchOptionsSave();
+    }
+
+    private void RemoveAllEnvRows_Click(object sender, RoutedEventArgs e)
+    {
+        if (_launchOptionsRunner is not { } profile || _envRows.Count == 0) return;
+        var answer = LocBox.Show(this, $"Remove all {_envRows.Count} environment variable(s) for {profile.DisplayName}?",
+            "Remove all variables", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (answer != MessageBoxResult.Yes) return;
+        ClearEnvRows();
+        UpdateEnvRowsEmptyText();
+        ScheduleLaunchOptionsSave();
+    }
+
+    /// <summary>Adds NAME=value lines from the clipboard; a name that already has a row gets the new value.</summary>
+    private void PasteEnvList_Click(object sender, RoutedEventArgs e)
+    {
+        string text;
+        try { text = Clipboard.GetText(); }
+        catch { text = ""; }
+
+        var env = LaunchOptionsService.ParseEnv(text, out var errors);
+        if (env.Count == 0)
+        {
+            SetLaunchOptionsStatus("Nothing to paste: copy lines like NAME=value first.", "Status.DangerMuted");
+            return;
+        }
+
+        // Drop empty rows left from "Add variable" so the pasted list is not split by blanks.
+        foreach (var blank in _envRows.Where(r => r.Name.Trim() == "" && r.Value.Trim() == "").ToList())
+        {
+            blank.PropertyChanged -= EnvRow_PropertyChanged;
+            _envRows.Remove(blank);
+        }
+
+        foreach (var (name, value) in env)
+        {
+            var existing = _envRows.FirstOrDefault(r => string.Equals(r.Name.Trim(), name, StringComparison.OrdinalIgnoreCase));
+            if (existing != null) existing.Value = value;
+            else AddEnvRow(name, value);
+        }
+
+        UpdateEnvRowsEmptyText();
+        FlushLaunchOptionsSave(force: true);
+        if (errors.Count > 0)
+            SetLaunchOptionsStatus(LaunchOptionsStatusText.Text + $" Skipped {errors.Count} line(s). {errors[0]}", "Status.WarningVivid");
+    }
+
+    /// <summary>Copies the variables as NAME=value lines (what Paste list reads), plus the extra arguments as a comment.</summary>
+    private void CopyEnvList_Click(object sender, RoutedEventArgs e)
+    {
+        var rows = _envRows.Where(r => r.Name.Trim() != "").ToList();
+        var args = LaunchOptionsArgsBox.Text.Trim();
+        if (rows.Count == 0 && args == "")
+        {
+            SetLaunchOptionsStatus("Nothing to copy yet.", "Text.StatusIdle");
+            return;
+        }
+
+        var sb = new System.Text.StringBuilder();
+        if (_launchOptionsRunner != null) sb.Append("# ").Append(_launchOptionsRunner.DisplayName).AppendLine(" launch options");
+        if (args != "") sb.Append("# Extra arguments: ").AppendLine(args);
+        foreach (var row in rows) sb.Append(row.Name.Trim()).Append('=').AppendLine(row.Value);
+
+        try
+        {
+            Clipboard.SetText(sb.ToString());
+            SetLaunchOptionsStatus($"Copied {rows.Count} variable(s) to the clipboard.", "Status.SuccessVivid");
+        }
+        catch (Exception ex)
+        {
+            SetLaunchOptionsStatus("Could not copy: " + ex.Message, "Status.DangerMuted");
+        }
+    }
+
+    /// <summary>Saves shortly after the last change, so typing does not write the file on every key.</summary>
+    private void ScheduleLaunchOptionsSave()
+    {
+        if (_loadingLaunchOptions || _launchOptionsRunner == null) return;
+        if (_launchOptionsSaveTimer == null)
+        {
+            _launchOptionsSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+            _launchOptionsSaveTimer.Tick += (_, _) => FlushLaunchOptionsSave(force: true);
+        }
+        _launchOptionsSaveTimer.Stop();
+        _launchOptionsSaveTimer.Start();
+    }
+
+    /// <summary>Saves now if a save is waiting (or always, with <paramref name="force"/>).</summary>
+    private void FlushLaunchOptionsSave(bool force = false)
+    {
+        var pending = _launchOptionsSaveTimer?.IsEnabled == true;
+        _launchOptionsSaveTimer?.Stop();
+        if (pending || force) SaveLaunchOptions();
+    }
+
+    /// <summary>
+    /// Saves the rows that are valid. A row with a missing, invalid or repeated name is marked and left out,
+    /// and the status line says why. A fully empty row is ignored.
+    /// </summary>
+    private void SaveLaunchOptions()
+    {
+        if (_launchOptionsRunner is not { } profile) return;
+
+        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var problems = 0;
+        string? firstProblem = null;
+        for (var i = 0; i < _envRows.Count; i++)
+        {
+            var row = _envRows[i];
+            var name = row.Name.Trim();
+            var value = row.Value;   // used exactly as typed: spaces can matter in a value
+
+            if (name == "" && value.Trim() == "") { row.Error = null; continue; }
+            if (name == "") row.Error = "Add a name.";
+            else if (!LaunchOptionsService.IsValidName(name)) row.Error = "A name cannot contain =.";
+            else if (env.ContainsKey(name)) row.Error = "This name is already in a row above.";
+            else if (LaunchOptionsService.CheckValue(value) is { } valueProblem) row.Error = valueProblem;
+            else { env[name] = value; row.Error = null; continue; }
+
+            problems++;
+            firstProblem ??= $"Row {i + 1}: {row.Error}";
+        }
+
+        var options = new RunnerLaunchOptions { Env = env, ExtraArgs = LaunchOptionsArgsBox.Text.Trim() };
+        _launchStore.Set(profile.Id, options);
+        if (_launchStore.Save() is { } saveError)
+        {
+            SetLaunchOptionsStatus("Not saved: " + saveError, "Status.DangerMuted");
+            return;
+        }
+
+        if (problems > 0)
+            _runnerLogs.Get(profile.Id).Write($"Launch options: {problems} row(s) skipped. {firstProblem}");
+
+        var saved = "Saved. " + DescribeLaunchOptions(options);
+        if (_launchStore.TakeNotice() is { } notice)
+            SetLaunchOptionsStatus($"{saved} {notice}", "Status.WarningVivid");
+        else if (problems > 0)
+            SetLaunchOptionsStatus($"{saved} {problems} row(s) skipped. {firstProblem}", "Status.WarningVivid");
+        else
+            SetLaunchOptionsStatus(saved, "Status.SuccessVivid");
+    }
+
+    private static string DescribeLaunchOptions(RunnerLaunchOptions? options)
+    {
+        if (options is not { IsEmpty: false }) return "No launch options. It starts normally.";
+        var text = $"{options.Env.Count} variable(s)";
+        if (!string.IsNullOrWhiteSpace(options.ExtraArgs)) text += $", arguments: {options.ExtraArgs.Trim()}";
+        return text + ".";
+    }
+
+    private void SetLaunchOptionsStatus(string text, string brushKey)
+    {
+        LaunchOptionsStatusText.Text = text;
+        LaunchOptionsStatusText.SetResourceReference(TextBlock.ForegroundProperty, brushKey);
+    }
+
+    private void GithubPageButton_Click(object sender, RoutedEventArgs e) =>
+        AmericasLauncher.Services.ExternalLink.Open("https://github.com/isaac-btw/AmericasLauncher");
+
+    private void Hyperlink_RequestNavigate(object sender, RequestNavigateEventArgs e)
+    {
+        AmericasLauncher.Services.ExternalLink.Open(e.Uri.AbsoluteUri);
+        e.Handled = true;
+    }
+
+    private async void PortRefresh_Click(object sender, RoutedEventArgs e) => await LoadPortStatusAsync();
+
+    private async Task LoadPortStatusAsync()
+    {
+        PortRefreshButton.IsEnabled = false;
+        PortUpdatedText.Text = "Loading...";
+        try
+        {
+            var report = await _portStatus.FetchAsync();
+            var leader = report.Leader;
+            PortUpdatedText.Text = string.IsNullOrWhiteSpace(report.UpdatedAt) ? "Updated" : $"Updated: {report.UpdatedAt}";
+            PortLeaderNameText.Text = leader?.Name ?? "-";
+            PortOverallScoreText.Text = leader == null ? "--%" : leader.ScoreText;
+            PortOverallProgressBar.Value = leader?.Score ?? 0;
+            PortTop3Text.Text = $"Top 3 avg: {report.Top3Average:0.0}% · Reached: {leader?.Reached ?? "-"}";
+            PortRaceList.ItemsSource = report.Race;
+        }
+        catch (Exception ex)
+        {
+            PortUpdatedText.Text = "Failed to load: " + ex.Message;
+        }
+        finally
+        {
+            PortRefreshButton.IsEnabled = true;
+        }
+    }
+
+    private void PortReport_Click(object sender, RoutedEventArgs e) => OpenSite(PortStatusService.SiteUrl);
+
+    private void PortRepo_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is System.Windows.Controls.Button { Tag: string url } && url.Length > 0) OpenSite(url);
+    }
+
+    private static void OpenSite(string url)
+    {
+        try { AmericasLauncher.Services.ExternalLink.Open(url); }
+        catch (Exception ex) { LocBox.Show("Could not open browser: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
+    // A manual check supersedes a slow startup request and any retry it has scheduled.
+    private int _launcherCheckGeneration;
+
+    private void RememberLauncherCheck(LauncherUpdateResult? result)
+    {
+        if (!_config.LimitStartupChecks) return;
+        var check = result is { HasRelease: true } && Version.TryParse(result.LatestVersion?.TrimStart('v', 'V'), out _)
+            ? new LauncherCheck(DateTimeOffset.UtcNow, LauncherUpdateService.CurrentVersionString, result.IsUpdateAvailable, result.LatestVersion)
+            : null;
+        if (_config.LastLauncherCheck == check) return;
+        _config.LastLauncherCheck = check;
+        _configService.Save(_config);
+    }
+
+    private async void CheckLauncherUpdate_Click(object sender, RoutedEventArgs e)
+    {
+        _launcherCheckGeneration++;
+        CheckLauncherUpdateButton.IsEnabled = false;
+        OpenReleaseButton.Visibility = Visibility.Collapsed;
+        LauncherUpdateStatusText.Text = "Checking for updates...";
+        LauncherUpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "Text.StatusNeutral");
+
+        try
+        {
+            var res = await _launcherUpdates.CheckForUpdateAsync();
+            RememberLauncherCheck(res);
+            SetUpdateIndicator(res.IsUpdateAvailable);
+            ShowOutdatedWarning(res.LatestVersion);
+            LauncherUpdateStatusText.Text = res.Message;
+            LauncherUpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, res.IsUpdateAvailable
+                ? "Status.WarningVivid"
+                : res.HasRelease ? "Status.SuccessVivid" : "Text.StatusNeutral");
+
+            _latestReleaseUrl = res.ReleaseUrl;
+            _latestUpdate = res.IsUpdateAvailable ? res : null;
+            ShowAvailableRelease();
+            OpenReleaseButton.Content = CanInstall(res) ? "Update Now" : "Open Release";
+            OpenReleaseButton.Visibility = res.IsUpdateAvailable &&
+                (!string.IsNullOrWhiteSpace(res.DownloadUrl) || !string.IsNullOrWhiteSpace(res.ReleaseUrl))
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+        catch (Exception ex)
+        {
+            RememberLauncherCheck(null);
+            LauncherUpdateStatusText.Text = "Could not check for updates: " + ex.Message;
+            LauncherUpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "Status.Danger");
+        }
+        finally
+        {
+            CheckLauncherUpdateButton.IsEnabled = !_launcherUpdating;
+        }
+    }
+
+    private async void OpenRelease_Click(object sender, RoutedEventArgs e)
+    {
+        if (_latestUpdate is { } update && CanInstall(update))
+        {
+            if (_launcherUpdating) return;   // Auto Update is already installing this one, or waiting to
+            _launcherUpdating = true;
+            CheckLauncherUpdateButton.IsEnabled = false;
+            OpenReleaseButton.IsEnabled = false;
+            try
+            {
+                await _launcherUpdates.DownloadAndApplyUpdateAsync(
+                    update,
+                    msg => Dispatcher.Invoke(() => LauncherUpdateStatusText.Text = msg),
+                    beforeInstall: () => WaitUntilLauncherIdleAsync(() => LauncherUpdateStatusText.Text = UpdateWaitingText));
+                Application.Current.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                LauncherUpdateService.LogProblem($"manual update to {update.LatestVersion} failed: " + ex);
+                LauncherUpdateStatusText.Text = "Update failed: " + ex.Message;
+                LauncherUpdateStatusText.SetResourceReference(TextBlock.ForegroundProperty, "Status.Danger");
+                CheckLauncherUpdateButton.IsEnabled = true;
+                OpenReleaseButton.IsEnabled = true;
+                EndLauncherUpdate();
+            }
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_latestReleaseUrl))
+            AmericasLauncher.Services.ExternalLink.Open(_latestReleaseUrl);
+    }
+
+    /// <summary>"Update Now" installs in place; a release without its zip yet, or a development build, opens the page.</summary>
+    private static bool CanInstall(LauncherUpdateResult res) =>
+        res.IsUpdateAvailable && !string.IsNullOrWhiteSpace(res.DownloadUrl) && LauncherUpdateService.CanSelfUpdate;
+
+    /// <summary>
+    /// An update is being downloaded, is waiting or is being installed. Only one runs at a time: two would unpack into
+    /// the same temporary folder and swap the same files.
+    /// </summary>
+    private bool _launcherUpdating;
+    private bool _updateLockedWindow;
+
+    // Multiple Runtime downloads can be in progress at the same time.
+    private int _runtimeDownloads;
+
+    /// <summary>An update failed: the window is usable again and another update can start.</summary>
+    private void EndLauncherUpdate()
+    {
+        _launcherUpdating = false;
+        CheckLauncherUpdateButton.IsEnabled = true;
+        OpenReleaseButton.IsEnabled = true;
+        if (!_updateLockedWindow) return;
+        _updateLockedWindow = false;
+        IsEnabled = true;
+    }
+
+    private const string UpdateWaitingText = "The update is ready. It installs when the running install or game has finished.";
+
+    /// <summary>
+    /// True while the launcher runs something that closing it would cut off: a download, an install or a build of any
+    /// runner, a configure, or a game it started.
+    /// </summary>
+    private bool LauncherBusyExcludingSaveOps =>
+        RunnerOperationInProgress || _detected.Count > 0
+        || _darnerBusy || _darnerRunning
+        || _cnfBusy || _cnfRunning
+        || _reviBusy || _reviRunning
+        || _mxBusy || _mxRunning || _menyooBusy || _vodkaMoving
+        || _storageDeleting || _runtimeDownloads > 0
+        || _foxBusy || _wsBusy;
+
+    private bool LauncherBusyExcludingSaveBackup => LauncherBusyExcludingSaveOps || _autoSaveBusy;
+
+    private bool LauncherBusy => LauncherBusyExcludingSaveBackup || _saveBackupBusy;
+
+    /// <summary>
+    /// Returns once nothing is running. An update restarts the launcher, so it waits here: closing the launcher in the
+    /// middle of a build leaves git and cargo running with nobody reading them, and a game loses its log and input.
+    /// </summary>
+    private Task WaitUntilLauncherIdleAsync(Action onWaiting) => Dispatcher.InvokeAsync(async () =>
+    {
+        var told = false;
+        while (LauncherBusy || PortwatchHost.Content != null || !IsEnabled || OwnedWindows.Cast<Window>().Any(w => w.IsVisible))
+        {
+            if (!told)
+            {
+                told = true;
+                onWaiting();
+            }
+            await Task.Delay(TimeSpan.FromSeconds(1));
+        }
+        // Nothing is running, and nothing can be started any more: the files are swapped and the launcher restarts
+        // within a moment, so a click on Install or Launch in that moment would be cut off.
+        _updateLockedWindow = true;
+        IsEnabled = false;
+    }).Task.Unwrap();
+
+    private async Task AutoCheckUpdateAsync()
+    {
+        if (_config.LimitStartupChecks && _config.LastLauncherCheck is { } check
+            && check.CanReuse(DateTimeOffset.UtcNow, LauncherUpdateService.CurrentVersionString, _config.AutoUpdate))
+        {
+            SetUpdateIndicator(check.UpdateAvailable);
+            ShowOutdatedWarning(check.LatestVersion);
+            return;
+        }
+        var generation = ++_launcherCheckGeneration;
+        // Auto Update ON: the new version is downloaded and installed right away, no click needed.
+        // A failed check (no network yet, GitHub busy) is tried once more.
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            if (generation != _launcherCheckGeneration) return;
+            try
+            {
+                var res = await _launcherUpdates.CheckForUpdateAsync();
+                if (generation != _launcherCheckGeneration) return;
+                RememberLauncherCheck(res);
+                SetUpdateIndicator(res.IsUpdateAvailable);
+                ShowOutdatedWarning(res.LatestVersion);
+                _latestReleaseUrl = res.ReleaseUrl;
+                _latestUpdate = res.IsUpdateAvailable ? res : null;
+                ShowAvailableRelease();
+                // A development build (run from the source tree) never installs over its own build output.
+                // Started from a shortcut with --play: the game starts now, the update waits for the next normal start.
+                if (_config.AutoUpdate && res.IsUpdateAvailable && LauncherUpdateService.CanSelfUpdate && !StartedToPlay)
+                {
+                    if (string.IsNullOrWhiteSpace(res.DownloadUrl))
+                    {
+                        LauncherUpdateStatusText.Text = $"Update {res.LatestVersion} found, but its download is not ready yet.";
+                        LauncherUpdateService.LogProblem($"auto update: {res.LatestVersion} has no zip asset yet");
+                        return;
+                    }
+                    if (_launcherUpdating) return;   // Update Now was clicked first
+                    _launcherUpdating = true;
+                    CheckLauncherUpdateButton.IsEnabled = false;
+                    OpenReleaseButton.IsEnabled = false;
+                    AutoUpdateBannerText.Text = $"Updating to {res.LatestVersion}... the launcher restarts by itself.";
+                    AutoUpdateBanner.Visibility = Visibility.Visible;
+                    try
+                    {
+                        await _launcherUpdates.DownloadAndApplyUpdateAsync(res, msg => Dispatcher.Invoke(() =>
+                        {
+                            AutoUpdateBannerText.Text = $"Updating to {res.LatestVersion}: {msg}";
+                            LauncherUpdateStatusText.Text = msg;
+                        }), beforeInstall: () => WaitUntilLauncherIdleAsync(() =>
+                        {
+                            AutoUpdateBannerText.Text = $"Updating to {res.LatestVersion}: {UpdateWaitingText}";
+                            LauncherUpdateStatusText.Text = UpdateWaitingText;
+                        }));
+                    }
+                    catch
+                    {
+                        AutoUpdateBanner.Visibility = Visibility.Collapsed;
+                        EndLauncherUpdate();
+                        throw;
+                    }
+                    Application.Current.Shutdown();
+                }
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (generation != _launcherCheckGeneration) return;
+                RememberLauncherCheck(null);
+                // Silent on startup, but written to %LocalAppData%\AmericasLauncher\update.log
+                LauncherUpdateService.LogProblem($"startup update check failed (attempt {attempt}): " + ex.Message);
+                if (attempt == 2) { LauncherUpdateStatusText.Text = "Auto Update failed: " + ex.Message; return; }
+                await Task.Delay(TimeSpan.FromSeconds(3));
+            }
+        }
+    }
+
+    /// <summary>Game opens its download page in the browser; it never becomes a page, so it stays unchecked.</summary>
+    private void DownloadGameNav_Click(object sender, RoutedEventArgs e)
+    {
+        DownloadGameNavButton.IsChecked = false;
+        try { AmericasLauncher.Services.ExternalLink.Open("https://gtahub.st/a/ddls"); }
+        catch (Exception ex) { LocBox.Show(ex.Message, "Game", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
+    private void Quit_Click(object sender, RoutedEventArgs e)
+    {
+        if (_guardedGame != null || _autoSaveBusy) { Close(); return; }
+        if (LocBox.Show("Quit Americas Launcher?", "Quit", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+        if (_guardedGame != null || _autoSaveBusy) { Close(); return; }
+        Application.Current.Shutdown();
+    }
+
+    private void Coffee_Click(object sender, RoutedEventArgs e)
+    {
+        try { AmericasLauncher.Services.ExternalLink.Open("https://buymeacoffee.com/americaslauncher"); }
+        catch (Exception ex) { LocBox.Show("Could not open browser: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
+    private void Discord_Click(object sender, RoutedEventArgs e)
+    {
+        try { AmericasLauncher.Services.ExternalLink.Open("https://discord.gg/NSMRVUbHmJ"); }
+        catch (Exception ex) { LocBox.Show("Could not open browser: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
+    private void Discussions_Click(object sender, RoutedEventArgs e)
+    {
+        try { AmericasLauncher.Services.ExternalLink.Open("https://github.com/isaac-btw/AmericasLauncher/discussions"); }
+        catch (Exception ex) { LocBox.Show("Could not open browser: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error); }
+    }
+
+    private bool _languageInit;
+    private bool _themeInit;
+
+    private void Theme_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_themeInit || !IsLoaded || ThemeBox.SelectedItem is not System.Windows.Controls.ComboBoxItem { Tag: string theme }) return;
+        var normalized = ThemeService.Normalize(theme);
+        if (_config.Theme != normalized)
+        {
+            _config.Theme = normalized;
+            _configService.Save(_config);
+        }
+        ThemeService.Apply(normalized);
+    }
+
+    private void OnThemeChanged()
+    {
+        RefreshReleaseNotesTheme();
+        RefreshRunnerCards();
+        RefreshCnfLocationBar();
+        UpdateRunnerLegendAndButtons(SelectedProfile);
+        _ = RefreshSaveBackupPageIfShownAsync();
+    }
+
+    private void UiScale_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!IsLoaded || UiScaleSlider == null) return;
+        // Scaling while the mouse is down moves the slider away from the pointer: show the number and scale on release.
+        if (System.Windows.Input.Mouse.LeftButton == System.Windows.Input.MouseButtonState.Pressed
+            && (UiScaleSlider.IsMouseOver || UiScaleSlider.IsMouseCaptureWithin))
+        {
+            if (UiScaleText != null) UiScaleText.Text = $"{Math.Round(e.NewValue / 5) * 5:0}%";
+            return;
+        }
+        CommitUiScale();
+    }
+
+    private void UiScale_MouseReleased(object sender, System.Windows.Input.MouseButtonEventArgs e) => CommitUiScale();
+
+    // Also covers a drag that ends without a button release, such as switching windows.
+    private void UiScale_CaptureLost(object sender, System.Windows.Input.MouseEventArgs e) => CommitUiScale();
+
+    private void CommitUiScale()
+    {
+        if (!IsLoaded) return;
+        var pct = Math.Round(UiScaleSlider.Value / 5) * 5;
+        if (pct == _config.UiScale) { if (UiScaleText != null) UiScaleText.Text = $"{pct:0}%"; return; }
+        _config.UiScale = pct;
+        _configService.Save(_config);
+        ApplyUiScale(pct);
+    }
+
+    /// <summary>Scales the whole window content (the layout is measured at the scaled size, so it fills the window).</summary>
+    private void ApplyUiScale(double pct)
+    {
+        if (UiScaleText != null) UiScaleText.Text = $"{pct:0}%";
+        if (RootGrid != null) RootGrid.LayoutTransform = new System.Windows.Media.ScaleTransform(pct / 100, pct / 100);
+    }
+
+    /// <summary>The default 1600x900 window is taller than a 4K TV at 300% (about 1280x720 points): fit it to the work area.
+    /// A maximized window is skipped: its Width/Height are the maximized bounds, and writing those
+    /// into the window would make it restore at the size of the whole screen.</summary>
+    private void ClampWindowToScreen()
+    {
+        if (WindowState == WindowState.Maximized) return;
+        var area = SystemParameters.WorkArea;
+        if (Width > area.Width) Width = area.Width;
+        if (Height > area.Height) Height = area.Height;
+    }
+
+    private bool _wasMaximized;
+
+    /// <summary>Leaving the maximized state: keep the restored window inside the work area. Its
+    /// restore placement can push the resize corners past the screen edge, leaving them unreachable.</summary>
+    private void ClampRestoredWindow()
+    {
+        ClampWindowToScreen();   // WindowState is Normal here, so the size clamp applies
+        var area = SystemParameters.WorkArea;
+        if (double.IsNaN(Left) || double.IsNaN(Top)) return;
+        if (Left + Width > area.Right) Left = Math.Max(area.Left, area.Right - Width);
+        if (Top + Height > area.Bottom) Top = Math.Max(area.Top, area.Bottom - Height);
+        if (Left < area.Left) Left = area.Left;
+        if (Top < area.Top) Top = area.Top;
+    }
+
+    private void Language_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_languageInit || !IsLoaded || LanguageBox.SelectedItem is not System.Windows.Controls.ComboBoxItem { Tag: string language }) return;
+        _config.Language = language;
+        _configService.Save(_config);
+        Localizer.SetLanguage(language);
+        // The page name after the title is a copy of the translated menu label: copy it again in the new language.
+        UpdateTitleSection(_titleNav);
+        UpdatePlayTimeViews();
+        if (!CnfSaveOpenButton.IsEnabled)
+        {
+            CnfSavePathBox.Text = Localizer.T("Not found yet. Start CNF once so its data\\TITLE_ID\\saves folder is created, then press Refresh.");
+            CnfSavePathBox.FlowDirection = Localizer.RightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
+        }
+    }
+
+    private void LimitStartupChecks_Changed(object sender, RoutedEventArgs e)
+    {
+        var enabled = LimitStartupChecksToggle.IsChecked == true;
+        if (_config.LimitStartupChecks == enabled) return;
+        _config.LimitStartupChecks = enabled;
+        _config.LastLauncherCheck = null;
+        _configService.Save(_config);
+    }
+
+    private void AutoUpdate_Changed(object sender, RoutedEventArgs e)
+    {
+        var enabled = AutoUpdateToggle.IsChecked == true;
+        AutoUpdateToggle.Content = enabled ? "Auto Update: ON" : "Auto Update: OFF";
+        if (_config.AutoUpdate == enabled) return;   // set at startup
+        _config.AutoUpdate = enabled;
+        _configService.Save(_config);
+    }
+
+    private const FileAttributes ConfigBlockingAttributes = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System;
+    private bool _configSaveWarned;
+
+    /// <summary>config.json could not be written: explain it once per session and offer the fix.</summary>
+    private void ConfigSaveFailed(Exception error)
+    {
+        if (_configSaveWarned) return;
+        _configSaveWarned = true;
+        Dispatcher.BeginInvoke(() => ShowConfigSaveProblem(error));   // the constructor can save before the window is shown
+    }
+
+    private void ShowConfigSaveProblem(Exception error)
+    {
+        var file = new FileInfo(Paths.ConfigFile);
+        if (file.Exists && (file.Attributes & ConfigBlockingAttributes) != 0)
+        {
+            if (LocBox.Show(this,
+                    $"Americas Launcher cannot save your settings because this file is marked read-only, hidden or system:\n\n{file.FullName}\n\nClear those flags and save again?",
+                    "Settings not saved", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+            try
+            {
+                file.Attributes &= ~ConfigBlockingAttributes;
+                _configSaveWarned = false;   // explain again if something else still blocks the file
+                _configService.Save(_config);
+                return;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { error = ex; }
+        }
+
+        if (LocBox.Show(this,
+                $"Americas Launcher cannot save your settings to:\n\n{Paths.ConfigFile}\n\n{error.Message}\n\nAnother program may be blocking the file: antivirus (Windows Security > Ransomware protection > Controlled folder access) or a sync tool. Allow AmericasLauncher.exe there, or make sure your account can edit that folder. Changes made now last until the launcher closes.\n\nOpen the folder?",
+                "Settings not saved", MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+            OpenFolder(Paths.Root);
+    }
+
+    private void DiscordRpc_Changed(object sender, RoutedEventArgs e)
+    {
+        // The XAML sets the toggle's state before the config is loaded in the constructor; the constructor applies the saved value.
+        if (_config is null) return;
+        var enabled = DiscordRpcToggle.IsChecked == true;
+        DiscordRpcToggle.Content = enabled ? "Discord RPC: ON" : "Discord RPC: OFF";
+        if (_config.DiscordRpcEnabled == enabled)
+        {
+            DiscordRpcService.SetEnabled(enabled);
+            return;
+        }
+        _config.DiscordRpcEnabled = enabled;
+        _configService.Save(_config);
+        DiscordRpcService.SetEnabled(enabled);
+    }
+
+    private void DiscordRpcShowBuild_Changed(object sender, RoutedEventArgs e)
+    {
+        // The XAML sets the toggle's state before the config is loaded in the constructor; the constructor applies the saved value.
+        if (_config is null) return;
+        var enabled = DiscordRpcShowBuildToggle.IsChecked == true;
+        DiscordRpcShowBuildToggle.Content = enabled ? "Show Runners Name: ON" : "Show Runners Name: OFF";
+        if (_config.DiscordRpcShowBuild == enabled)
+        {
+            DiscordRpcService.SetShowBuild(enabled);
+            return;
+        }
+        _config.DiscordRpcShowBuild = enabled;
+        _configService.Save(_config);
+        DiscordRpcService.SetShowBuild(enabled);
+    }
+
+    private void ReviewBeforeBuild_Changed(object sender, RoutedEventArgs e)
+    {
+        var enabled = ReviewBeforeBuildToggle.IsChecked == true;
+        if (_config.ReviewBeforeBuild == enabled) return;   // set at startup
+        _config.ReviewBeforeBuild = enabled;
+        _configService.Save(_config);
+        ApplyReviewBeforeBuild();
+        _ = RefreshVersionAsync();
+    }
+
+    /// <summary>
+    /// Off: one "Install / Update" button (download and build). On: "Update Source" (download only)
+    /// and "Build" (build the downloaded source only), so new runner code can be checked in between.
+    /// </summary>
+    private void ApplyReviewBeforeBuild()
+    {
+        var review = _config.ReviewBeforeBuild;
+        ReviewBeforeBuildToggle.Content = review ? "Review Before Build: ON" : "Review Before Build: OFF";
+        UpdateRunnerLegendAndButtons(SelectedProfile);
+    }
+
+    /// <summary>One line of the Runners card: the runner's name, its address and the page it opens.</summary>
+    private sealed record RunnerLink(string Name, string Description, string Url);
+
+    /// <summary>Custom Runners first, then Darner, FoxHound, ReVIctory, CNF and VIctory - SandBar.</summary>
+    private List<RunnerLink> BuildRunnerLinks()
+    {
+        var links = new List<RunnerLink>();
+        foreach (var profile in _profiles.Where(profile => profile.IsCustom))
+        {
+            var url = (profile.GitUrl ?? "").Trim();
+            links.Add(new RunnerLink(profile.DisplayName, url.Length == 0 ? "No GitHub URL set yet. Set it in Custom Runners above." : url, url));
+        }
+        foreach (var (name, url) in new[]
+        {
+            (BuiltInRunners.Darner.Title, DarnerRepositoryUrl),
+            (BuiltInRunners.FoxHound.Title, FoxHoundPage),
+            (BuiltInRunners.ReVictory.Title, ReVIctoryRepositoryUrl),
+            ("CNF", CnfRepositoryUrl(CnfRunner.Original)),
+            (BuiltInRunners.Sandbar.Title, "https://github.com/SandBar-developer/VIctory-SandBar"),
+        })
+            links.Add(new RunnerLink(name, url, url));
+        return links;
+    }
+
+    /// <summary>Rebuilt each time the card opens, so a custom URL or name set since then shows.</summary>
+    private void RunnersExpander_Expanded(object sender, RoutedEventArgs e) =>
+        RunnersDirectoryList.ItemsSource = BuildRunnerLinks();
+
+    private void OpenRunnerGithub_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not System.Windows.Controls.Button { Tag: RunnerLink link }) return;
+        var url = link.Url.Trim();
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            LocBox.Show("No GitHub URL is set for this runner yet.", "Runners", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (url.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            url = url[..^4];
+        try
+        {
+            AmericasLauncher.Services.ExternalLink.Open(url);
+        }
+        catch (Exception ex)
+        {
+            LocBox.Show("Could not open browser: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    // Only a successful comparison can clear a known update or declare the build current.
+    private void SyncCardInstallState(RunnerProfile profile, bool installed, bool updateAvailable = false, bool checkedUpstream = false)
+    {
+        var before = profile.HealthState;
+        if (!installed)
+            profile.HealthState = before == RunnerHealthState.Broken ? before : RunnerHealthState.NotInstalled;
+        else if (updateAvailable) profile.HealthState = RunnerHealthState.UpdateAvailable;
+        else if (checkedUpstream) profile.HealthState = RunnerHealthState.UpToDate;
+        else if (before is not (RunnerHealthState.UpdateAvailable or RunnerHealthState.Broken))
+            profile.HealthState = RunnerHealthState.Installed;
+
+        if (profile.HealthState != before && SelectedProfile?.Id == profile.Id) UpdateRunnerLegendAndButtons(profile);
+    }
+
+    private Task<bool> CanCheckRunnerUpdatesAsync()
+    {
+        if (_gitAvailability is null || _gitAvailability.IsCompleted)
+            _gitAvailability = DependencyService.IsCommandAvailableAsync("git.exe");
+
+        return _gitAvailability;
+    }
+
+    /// <summary>Shows the installed version and whether a newer one exists upstream.</summary>
+    private async Task RefreshVersionAsync()
+    {
+        var ticket = ++_refreshCounter;   // ignore results if the selection changed meanwhile
+        UpdatePlayTimeViews();
+
+        if (SelectedProfile is not { } profile)
+        {
+            VersionText.Text = "Emulator version: -";
+            SetStatus("", "Text.StatusNone");
+            return;
+        }
+        if (DedicatedActionsFor(profile) != null)
+        {
+            UpdatePageRunnerUi();   // no git: it has its own update check
+            return;
+        }
+
+        // git takes a moment to answer: the card shown before must not leave its pill and version line on this one.
+        VersionText.Text = "";
+        SetStatus("", "Text.StatusNone");
+        if (RunnerService.InstallationMethodForUpdate(profile) is not { } method)
+        {
+            // A linked executable can coexist with an unrelated checkout and build marker.
+            var installed = RunnerInstalled(profile);
+            profile.HealthState = installed ? RunnerHealthState.Installed : RunnerHealthState.NotInstalled;
+            SetStatus(installed ? "Installed" : "Not installed", installed ? "Status.SuccessVivid" : "Text.StatusIdle");
+            return;
+        }
+        if (profile.Definition.Id == RunnerIds.Vodka && !RunnerInstalled(profile))
+        {
+            VersionText.Text = "Version: not installed";
+            SetStatus("Not installed", "Text.StatusIdle");
+            SyncCardInstallState(profile, installed: false);
+            return;
+        }
+        if (profile.IsCustom) _ = LoadCustomReleasesAsync(profile);   // shows Install Release when the repository has releases
+
+        try
+        {
+            if (await RefreshReleaseVersionAsync(profile, ticket)) return;
+            if (!method.RequiresBuild())
+            {
+                // A Bogdy package or a legacy Vodka build can run without a GitHub release marker.
+                var installed = RunnerInstalled(profile);
+                SyncCardInstallState(profile, installed);
+                VersionText.Text = installed && IsBogdy(profile) && BogdyPackage.InstalledTagFor(RunnerService.BogdyNvidia) is { } tag ? $"Release: {tag}" : "";
+                if (profile.HealthState == RunnerHealthState.UpdateAvailable)
+                    ShowRunnerUpdateStatus(hasUpdate: true, needsBuild: false);
+                else SetStatus(installed ? "Installed" : "Not installed", installed ? "Status.SuccessVivid" : "Text.StatusIdle");
+                return;
+            }
+
+            var gitAvailable = await CanCheckRunnerUpdatesAsync();
+            if (ticket != _refreshCounter) return;
+            if (profile.IsCustom && !IsMissingCustomUrl(profile))
+            {
+                var problem = await RunnerService.CustomSourceProblemAsync(profile);
+                if (ticket != _refreshCounter) return;
+                if (problem != null)
+                {
+                    VersionText.Text = "Check the Custom Runner URL and source folder";
+                    SetStatus("Source unavailable", "Status.WarningVivid");
+                    SyncCardInstallState(profile, installed: false);
+                    _runnerLogs.Get(profile.Id).Write("[!!] " + problem);
+                    return;
+                }
+            }
+            if (!gitAvailable)
+            {
+                SyncCardInstallState(profile, RunnerInstalled(profile));
+                VersionText.Text = RunnerInstalled(profile)
+                    ? "Emulator version: " + (BuiltVersion(profile) ?? "unknown")
+                    : "Emulator version: not installed";
+                SetStatus("Git is unavailable", "Text.StatusIdle");
+                return;
+            }
+
+            if (!RunnerInstalled(profile))
+            {
+                var source = await _runners.GetSourceVersionAsync(profile);
+                if (ticket != _refreshCounter) return;
+                if (source != "")
+                {
+                    VersionText.Text = $"Source: {source} · not built yet";
+                    SetStatus("Downloaded, not built", "Status.WarningVivid");
+                }
+                else
+                {
+                    VersionText.Text = "Emulator version: not installed";
+                    SetStatus("Not installed", "Text.StatusIdle");
+                }
+                SyncCardInstallState(profile, installed: false);
+                return;
+            }
+
+            var version = await _runners.GetInstalledVersionAsync(profile);
+            if (ticket != _refreshCounter) return;
+            var built = BuiltVersion(profile);
+            var needsBuild = built != null && version != "" && !string.Equals(built, version, StringComparison.OrdinalIgnoreCase);
+            VersionText.Text = needsBuild
+                ? $"Source: {version} · built: {built}"
+                : "Emulator version: " + (version == "" ? "unknown" : version);
+            SetStatus("Checking for updates...", "Text.StatusIdle");
+
+            var status = await _runners.CheckForUpdateAsync(profile);
+            if (ticket != _refreshCounter) return;
+            SyncCardInstallState(profile, installed: true,
+                updateAvailable: status == UpdateStatus.UpdateAvailable || needsBuild,
+                checkedUpstream: status is UpdateStatus.UpToDate or UpdateStatus.UpdateAvailable);
+
+            switch (status)
+            {
+                case UpdateStatus.NotChecked when !needsBuild:
+                    SetStatus(Localizer.T("Installed"), "Text.StatusIdle");
+                    break;
+                case UpdateStatus.NotChecked:
+                case UpdateStatus.UpToDate when needsBuild:
+                    SetStatus("Source newer than build", "Status.WarningVivid");
+                    break;
+                case UpdateStatus.UpToDate:
+                    SetStatus("Up to date", "Status.SuccessVivid");
+                    break;
+                case UpdateStatus.UpdateAvailable:
+                    SetStatus("New update available", "Status.WarningVivid");
+                    break;
+                default:
+                    SetStatus("Could not check for updates", "Text.StatusIdle");
+                    break;
+            }
+        }
+        catch
+        {
+            if (ticket != _refreshCounter) return;
+            SyncCardInstallState(profile, RunnerInstalled(profile));
+            SetStatus("Could not check for updates", "Text.StatusIdle");
+        }
+    }
+
+    /// <summary>The short revision this runner was last built from, or null if the launcher does not know.</summary>
+    private string? BuiltVersion(RunnerProfile profile) =>
+        _config.InstalledVersions.TryGetValue(profile.Id, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
+
+    private bool IsMissingCustomUrl(RunnerProfile? profile) =>
+        profile != null &&
+        profile.IsCustom &&
+        string.IsNullOrWhiteSpace(CustomUrl(profile.Id));
+
+    private void SetBusy(bool busy)
+    {
+        _runnerBusy = busy;
+        ApplyRunnerButtons();
+    }
+
+    private void SyncRunnerCheckButton()
+    {
+        if (RunnerCheckButton == null) return;
+        RunnerCheckButton.IsEnabled = SelectedProfile is { } profile && CanCheckProfile(profile);
+        SyncCustomReleaseButton();
+    }
+
+    internal enum RunnerPrimaryAction { Play, Install, Stop }
+
+    private RunnerPrimaryAction _launchButtonAction = RunnerPrimaryAction.Play;
+
+    private void SetLaunchButtonAction(RunnerPrimaryAction action, string? playLabel = null)
+    {
+        // The localizer and the button template can change the caption and icon.
+        // Session locks only need to know which action this button performs.
+        LaunchButton.Content = action switch
+        {
+            RunnerPrimaryAction.Stop => "■  Stop Game",
+            RunnerPrimaryAction.Install => "Install",
+            RunnerPrimaryAction.Play => playLabel ?? "▶  Launch Game",
+            _ => throw new ArgumentOutOfRangeException(nameof(action))
+        };
+
+        if (_launchButtonAction == action) return;
+        _launchButtonAction = action;
+        UpdatePlayLocks();
+    }
+
+    private void SetLaunchUi(bool active)
+    {
+        SetLaunchButtonAction(active ? RunnerPrimaryAction.Stop : RunnerPrimaryAction.Play);
+        if (active) _stopRequested = false;   // a new launch starts with a clickable Stop
+        ApplyRunnerButtons();
+    }
+
+    /// <summary>
+    /// The one place that enables or disables the buttons, the runner list and the shared progress bar
+    /// for the git runners. It reads what is really going on (a build, a running game, a Stop that was clicked) and
+    /// never what the controls show, so it gives the same answer whoever calls it: a settings change or a health
+    /// check during a game leaves Stop Game clickable. A page runner keeps its own rules (UpdatePageRunnerUi).
+    /// </summary>
+    private void ApplyRunnerButtons()
+    {
+        var profile = SelectedProfile;
+        var idle = !RunnerOperationInProgress;
+        OtherRunnersBox.IsEnabled = idle;
+        RuntimeButton.IsEnabled = idle;
+        Progress.IsIndeterminate = !idle;
+        if (DedicatedActionsFor(profile) != null)
+        {
+            UpdatePageRunnerUi();   // its own rules; refreshed here so its buttons come back when a game or a build ends
+            return;
+        }
+        var canInstall = idle && profile != null && profile.HealthState != RunnerHealthState.Broken && !IsMissingCustomUrl(profile);
+        UpdateSourceButton.IsEnabled = canInstall;
+        InstallButton.IsEnabled = canInstall;
+        LaunchButton.IsEnabled = LaunchButtonEnabled(profile);
+        SyncRunnerCheckButton();
+    }
+
+    /// <summary>
+    /// Launch Game / Stop Game of a git runner. While a game runs it is the Stop button: clickable until it was
+    /// clicked once. Otherwise it needs an idle page, a link for a custom runner and, for Vodka and VIctory-Bogdy,
+    /// a built exe.
+    /// </summary>
+    private bool LaunchButtonEnabled(RunnerProfile? profile)
+    {
+        if (_launchCts != null) return !_stopRequested;
+        if (_runnerBusy || profile == null) return false;
+        if (RunnerService.LinkedExe(profile) != null) return RunnerInstalled(profile);
+        if (IsMissingCustomUrl(profile)) return false;
+        return profile.Definition.DefaultInstallationMethod == InstallationKind.GitSource || RunnerInstalled(profile);
+    }
+
+    private void EndLaunch(CancellationTokenSource cts)
+    {
+        if (!ReferenceEquals(_launchCts, cts) || _guardedGame is { CanRelease: false }) return;
+        _launchCts = null;
+        var guarded = _guardedGame;
+        guarded?.Dispose();
+        _guardedGame = null;
+        if (_launchProfile?.Id is { } playKey)
+        {
+            if (PlayTimeStop(playKey) is { } played) _runnerLogs.Get(playKey).Write(played);
+            else if (guarded != null) EndSharedPlay(playKey);
+        }
+        _launchProfile = null;
+        _stopRequested = false;
+        _runningProcess = null;
+        SetLogInputSender(null);
+        cts.Dispose();
+        SetLaunchUi(false);
+        UpdateRunnerLegendAndButtons(SelectedProfile);   // the card that is shown may be another one than the game's by now
+        DiscordRpcService.ClearBuild();
+        CommandLineGameEnded();
+    }
+
+    private string DiscordBuildName(RunnerProfile profile)
+    {
+        if (profile.IsCustom
+            && (!_config.CustomRunnerNames.TryGetValue(profile.Id, out var customName) || string.IsNullOrWhiteSpace(customName))
+            && RepoNameFromUrl(profile.GitUrl) is { } repoName)
+            return repoName;
+        return profile.DisplayName;
+    }
+
+    private static string? RepoNameFromUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        var trimmed = url.Trim();
+        var path = Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ? uri.AbsolutePath : trimmed;
+        path = path.TrimEnd('/');
+        if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            path = path[..^4];
+        var sep = path.LastIndexOfAny(['/', ':']);
+        var name = sep >= 0 ? path[(sep + 1)..] : path;
+        return string.IsNullOrWhiteSpace(name) ? null : name;
+    }
+
+    /// <summary>
+    /// Works at any time after Launch was clicked: while the game runs.
+    /// Stops the game and any leftover process of the runner's exe (e.g. darner.exe).
+    /// </summary>
+    private void StopGame()
+    {
+        var cts = _launchCts;
+        var profile = _launchProfile;
+        if (cts == null || profile == null) return;
+        var log = _runnerLogs.WriterFor(profile.Id);
+
+        log("Stopping...");
+        _stopRequested = true;   // prevent double clicks until the launch has fully ended
+        ApplyRunnerButtons();
+
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+
+        if (_guardedGame is { } guarded)
+        {
+            try { guarded.Stop(); }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                log("Could not stop the game: " + ex.Message);
+                _stopRequested = false;
+                _sessionStopping = false;
+                ApplyRunnerButtons();
+                UpdateSessionDetails();
+            }
+            return; // Completion is confirmed by the job watcher, even if Stop failed.
+        }
+
+        try { _runningProcess?.Kill(entireProcessTree: true); }
+        catch { /* already exited */ }
+
+        var killed = RunnerService.KillRunnerProcesses(profile);
+        if (killed > 0) log($"Closed {killed} background process(es).");
+
+        log("Stopped.");
+        EndLaunch(cts);
+    }
+
+    private int _healthRequest;
+
+    private async Task CheckAllRunnersHealthAsync()
+    {
+        var request = ++_healthRequest;
+        SyncPageRunnerStates();   // their own installed check, no git
+        var gitAvailable = await CanCheckRunnerUpdatesAsync();
+
+        // Check Git profiles in the background. Channel builds and packaged
+        // downloads are checked when active. Dedicated downloads have already
+        // supplied their own installation status in SyncPageRunnerStates.
+        var profiles = ActiveExecutableProfiles
+            .Where(profile => profile.Definition.DefaultInstallationMethod == InstallationKind.GitSource || profile == SelectedProfile);
+        var tasks = profiles.Select(async profile =>
+        {
+            var method = RunnerService.InstallationMethodForUpdate(profile);
+            var checksSource = method?.RequiresBuild() == true;
+            if (checksSource && !gitAvailable) return;
+            var url = profile.GitUrl;
+            var before = profile.HealthState;
+            var dir = RunnerService.SourceDir(profile);
+            var exe = RunnerService.ExePath(profile);
+            var state = await _runners.CheckHealthAsync(profile);
+            // Source already updated but not built yet: show it like an update (yellow). Not for a runner that runs its release.
+            if (state is RunnerHealthState.UpToDate or RunnerHealthState.Installed && checksSource && BuiltVersion(profile) is { } built)
+            {
+                var source = await _runners.GetSourceVersionAsync(profile);
+                if (source != "" && !string.Equals(source, built, StringComparison.OrdinalIgnoreCase))
+                    state = RunnerHealthState.UpdateAvailable;
+            }
+            Dispatcher.Invoke(() =>
+            {
+                if (profile.GitUrl != url || exe != RunnerService.ExePath(profile)) return;
+                if (method != RunnerService.InstallationMethodForUpdate(profile)) return;
+                if (request != _healthRequest || dir != RunnerService.SourceDir(profile) || before != profile.HealthState) return;
+                if (method != null && state == RunnerHealthState.Installed && before == RunnerHealthState.UpdateAvailable) return;
+                profile.HealthState = state;
+                if (SelectedProfile?.Id == profile.Id)
+                    UpdateRunnerLegendAndButtons(profile);
+            });
+        });
+        await Task.WhenAll(tasks);
+    }
+
+    private void UpdateRunnerLegendAndButtons(RunnerProfile? profile)
+    {
+        ApplyRunnerLegendAndButtons(profile);
+        HideLinkedActions(profile);
+        RefreshLocationBars();
+    }
+
+    private void ApplyRunnerLegendAndButtons(RunnerProfile? profile)
+    {
+        ConfigureRunnerCardActions(profile);
+        if (profile == null)
+        {
+            RunnerColorLegendText.Text = "Please select a runner";
+            ApplyRunnerButtons();
+            UpdatePageRunnerUi();
+            return;
+        }
+        if (DedicatedActionsFor(profile) != null)
+        {
+            UpdatePageRunnerUi();   // its own installed check and actions
+            return;
+        }
+
+        var method = RunnerService.InstallationMethodForUpdate(profile);
+        var review = _config.ReviewBeforeBuild && method?.RequiresBuild() == true;
+        var release = method == InstallationKind.GitHubRelease;
+        var canRelease = method != null && CustomHasReleases(profile);
+        RunnerColorLegendText.Text = profile.HealthState switch
+        {
+            RunnerHealthState.Installed => Localizer.T("Installed"),
+            RunnerHealthState.UpToDate => "Green: Runner is installed and up to date.",
+            RunnerHealthState.UpdateAvailable when release => "Yellow: A newer release is available (Update Release).",
+            RunnerHealthState.NotInstalled when canRelease => review
+                ? "Black: Not installed. Install Release, or Update Source then Build."
+                : "Black: Not installed. Install Release, or Install / Update to build it.",
+            RunnerHealthState.Broken => "Red: Runner repository was deleted or is no longer working.",
+            RunnerHealthState.UpdateAvailable => review
+                ? "Yellow: New source upstream (Update Source), or downloaded but not built yet (Build)."
+                : "Yellow: Runner is installed, but an update is available.",
+            _ => review ? "Black: Runner is not built yet." : "Black: Runner is not installed yet."
+        };
+
+        ApplyRunnerButtons();
+        UpdatePageRunnerUi();   // puts back the git runners' buttons after a page runner was shown
+    }
+
+    private void BrowseFolder_Click(object sender, RoutedEventArgs e) => ChooseGameFolder(this);
+
+    internal void ChooseGameFolder(Window dialogOwner)
+    {
+        var dlg = new OpenFolderDialog { Title = Localizer.T("Select the game folder") };
+        if (dlg.ShowDialog(dialogOwner) != true) return;
+        var folder = dlg.FolderName;
+
+        const string gameConfigFile = "microsoft_gameconfig.bin";
+        if (!File.Exists(Path.Combine(folder, gameConfigFile)))
+        {
+            var gameSub = Path.Combine(folder, "game");
+            if (Directory.Exists(gameSub) && File.Exists(Path.Combine(gameSub, gameConfigFile)))
+            {
+                folder = gameSub;
+                LocBox.Show(dialogOwner,
+                    $"Found {gameConfigFile} inside the \"game\" subfolder. Automatically selected:\n\n{folder}",
+                    "Game Folder", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                LocBox.Show(dialogOwner,
+                    "Wrong folder selected.\n\nPlease select the folder that contains microsoft_gameconfig.bin, anim.rpf, audio.rpf, and the \"data\" and \"pack\" folders.",
+                    "Game Folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
+        if (!File.Exists(Path.Combine(folder, "game_scarlett_master.exe")))
+        {
+            LocBox.Show(dialogOwner,
+                "game_scarlett_master.exe was not found in the selected folder.\n\ngame_scarlett_master.exe must be inside this folder. On the page where you downloaded the game, scroll to the bottom and download \"Early_xmas\".",
+                "Game Folder", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        // The folder has the game in it: its exe is selected too, unless one inside this folder already is.
+        var exe = GamePaths.Problem(folder, _config.GameExe) == null ? _config.GameExe
+            : GameFinder.ExeIn(folder) ?? _config.GameExe;
+        SaveGamePaths(folder, exe);
+    }
+
+    private void BrowseExe_Click(object sender, RoutedEventArgs e) => ChooseGameExe(this);
+
+    internal void ChooseGameExe(Window dialogOwner)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = Localizer.T("Select the game exe (game_scarlett_master.exe)"),
+            Filter = Localizer.T("Game executable (*.exe)") + "|*.exe"
+        };
+        if (Directory.Exists(_config.GameFolder)) dlg.InitialDirectory = _config.GameFolder;
+        if (dlg.ShowDialog(dialogOwner) == true) UseGameExecutable(dlg.FileName);
+    }
+
+    private void UseGameExecutable(string exe)
+    {
+        if (!GamePaths.GameExeExists(exe) || Path.GetDirectoryName(exe) is not { } parent)
+        {
+            SetStatus(GamePaths.ChooseGameExe, "Status.Danger");
+            return;
+        }
+        if (GamePaths.Is32BitProgram(exe))
+        {
+            LocBox.Show(GamePaths.NotThe64BitGame, "AmericasLauncher", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;   // the earlier choice stays
+        }
+
+        var folder = _config.GameFolder;
+        if (string.IsNullOrWhiteSpace(folder)) folder = parent;
+        else if (!Directory.Exists(folder) || !GamePaths.InsideGameFolder(folder, exe))
+        {
+            // Changing the game folder also changes where some runners are installed.
+            // Keep both selections until the player accepts the new pair.
+            var win = NewDialog("Change game folder", 560, 320);
+            var change = new Button { Content = "Change game folder", Style = (Style)FindResource("PatriotBlueButton"), Margin = new Thickness(0, 0, 8, 0) };
+            var cancel = new Button { Content = "Cancel", Style = (Style)FindResource("SecondaryButton"), IsCancel = true, IsDefault = true };
+            change.Click += (_, _) => win.DialogResult = true;
+            cancel.Click += (_, _) => win.DialogResult = false;
+            var details = new StackPanel();
+            details.Children.Add(Txt("Use the folder containing this .exe as your new Game Folder?", 14, "Text.Heading"));
+            foreach (var (label, path) in new[] { ("Game Folder", folder), ("Game Executable", exe) })
+            {
+                details.Children.Add(Txt(label, 13, "Text.Heading"));
+                var value = Txt(path);
+                value.FlowDirection = FlowDirection.LeftToRight;
+                details.Children.Add(value);
+            }
+            win.Content = DialogLayout(new ScrollViewer { Content = details, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, change, cancel);
+            win.Loaded += (_, _) => cancel.Focus();
+            if (win.ShowDialog() != true || !GamePaths.GameExeExists(exe)) return;
+            folder = parent;
+        }
+        SaveGamePaths(folder, exe);
+    }
+
+    private void SaveGamePaths(string folder, string exe)
+    {
+        GameFolderBox.Text = _config.GameFolder = folder;
+        GameExeBox.Text = _config.GameExe = exe;
+        _configService.Save(_config);
+        UpdateOneClickState();
+        UpdateMissingPathsBanner();
+        SyncLmbGameDir();
+    }
+
+    private async void Launch_Click(object sender, RoutedEventArgs e)
+    {
+        // The button is "Stop Game" from the first moment of the launch.
+        if (_launchCts != null)
+        {
+            StopGame();
+            return;
+        }
+        if (_vodkaMoving) return;   // Vodka's saves and cache are between two folders (location bar)
+
+        if (SelectedProfile is not { } profile) return;
+        if (DedicatedActionsFor(profile) != null) { InvokePageRunnerPrimaryAction(profile); return; }
+        if (BlockedByRunningGame()) return;
+        var log = _runnerLogs.WriterFor(profile.Id);
+        FlushLaunchOptionsSave();
+
+        var method = RunnerService.InstallationMethodForUpdate(profile);
+        if (profile.IsCustom && method == InstallationKind.GitSource)
+        {
+            var problem = await RunnerService.CustomSourceProblemAsync(profile);
+            if (SelectedProfile != profile || RunnerOperationInProgress) return;
+            if (problem != null) { log("[!!] " + problem); return; }
+        }
+        if (!RunnerInstalled(profile))
+        {
+            if (method == null)
+            {
+                log(Localizer.T("Your copy is no longer there"));
+                return;
+            }
+            if (!method.Value.RequiresBuild())
+            {
+                log("Click 'Install / Update' first.");
+                return;
+            }
+            if (profile.UsesSourceChannels && !RunnerService.HasSource(profile))
+            {
+                // Nothing downloaded yet: open the menu the first step is in, rather than only naming it.
+                log("Pick 'Install Stable' in the 'Install Source' menu, then click 'Build'.");
+                VodkaSourceMenu.IsOpen = true;
+                return;
+            }
+            if (CustomHasReleases(profile))
+            {
+                // The repository publishes ready-made builds: offer those first.
+                log(_config.ReviewBeforeBuild
+                    ? "Click 'Install Release' first (a ready-made build from GitHub), or 'Update Source', then 'Build'."
+                    : "Click 'Install Release' first (a ready-made build from GitHub), or 'Install / Update' to build it.");
+                await InstallerFor(profile, InstallationKind.GitHubRelease).InstallFromCard();
+                return;
+            }
+            log(profile.UsesSourceChannels ? "The source is downloaded but not built. Click 'Build' first."
+                : _config.ReviewBeforeBuild ? "Click 'Update Source', then 'Build' first." : "Click 'Install / Update' first.");
+            return;
+        }
+        if (GamePathProblem() is { } pathProblem)
+        {
+            log(pathProblem);
+            ShowGameSettings();
+            return;
+        }
+
+        var configuredExe = _config.GameExe;
+        var exe = Path.GetFullPath(configuredExe);
+
+        // Vodka cannot start without the Direct3D 12 runtime next to vodka.exe: get it first (#625, #647).
+        if (profile.Supports(RunnerCapability.RequiresD3D12) && !await EnsureVodkaD3D12Async(profile)) return;
+        if (IsBogdy(profile) && !File.Exists(RunnerService.ExePath(profile)))
+        {
+            LocBox.Show("Install VIctory - Bogdy first (Install / Update).", "Not Installed", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // Before the shared saves session: the backup reads the saves as they are now.
+        if (VodkaContinuedNative.IsChosen(profile, _launchStore.Get(profile.Id)))
+        {
+            if (!await ReadyVodkaContinuedNativeAsync(profile, log)) return;
+            if (SelectedProfile != profile || _launchCts != null || RunnerOperationInProgress || BlockedByRunningGame()) return;
+        }
+
+        var guardedRoot = GuardedVodkaRoot(profile);
+        if (guardedRoot != null && (_updateLockedWindow || _launchCts != null || BlockedByRunningGame())) return;
+        if (guardedRoot != null && !GamePaths.SameExecutableSelection(configuredExe, _config.GameExe))
+        {
+            log("The selected game changed while preparing to launch. Start Play again.");
+            return;
+        }
+        if (!BeginSharedPlay(profile.Id, DiscordBuildName(profile), guardedRoot, exe)) return;
+        var guarded = _guardedGame = profile.Definition.Id == RunnerIds.Vodka ? new GuardedGameJob() : null;
+
+        var cts = new CancellationTokenSource();
+        _launchCts = cts;
+        _launchProfile = profile;
+        try
+        {
+            HideRunProblem();
+            DiscordRpcService.SetBuild(DiscordBuildName(profile));
+            PlayTimeStart(profile.Id, DiscordBuildName(profile));
+            SetLaunchUi(true);
+            if (IsBogdy(profile))
+            {
+                await BogdyLaunchAsync(profile, cts.Token);
+                EndLaunch(cts);
+                return;
+            }
+
+            if (profile.Supports(RunnerCapability.ProPreset) && SavedVodkaConsole(profile) == "pro") ApplyVodkaProSettings(profile, on: true);
+            var options = _launchStore.Get(profile.Id);
+            var process = await _launcher.Launch(
+                profile, _config.GameFolder, exe, log,
+                onExited: () =>
+                {
+                    try { Dispatcher.Invoke(() => EndLaunch(cts)); }
+                    catch { /* the window is closing */ }
+                },
+                ct: cts.Token,
+                options: options,
+                consoleMode: ConsoleModeFor(profile),
+                resolution: ResolutionFor(profile),
+                gpu: SelectedGpu,
+                useRecommended: _config.UseRecommended,
+                onProblem: problem => ShowRunProblem(problem, log),
+                guarded: guarded);
+
+            // Stop was clicked just as the game process was being started: close it right away.
+            if (!ReferenceEquals(_launchCts, cts))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { /* already exited */ }
+                return;
+            }
+
+            _runningProcess = process;
+            CommandLineGameRunning();   // --close-on-start (MainWindow.CommandLine.cs)
+            // The log's input box writes to the game's input.
+            SetLogInputSender(text =>
+            {
+                try
+                {
+                    if (guarded is { CanRelease: false } || !process.HasExited)
+                    {
+                        var input = guarded?.Input ?? process.StandardInput;
+                        input.WriteLine(text);
+                        input.Flush();
+                    }
+                }
+                catch { /* the game has exited */ }
+            });
+            log("Started.");
+        }
+        catch (OperationCanceledException)
+        {
+            // Stop Game: StopGame() has already cleaned up and logged.
+            EndLaunch(cts);
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(_launchCts, cts)) log("ERROR: " + ex.Message);
+            EndLaunch(cts);
+        }
+    }
+
+    private Action<string>? _sendLogInput;
+
+    private void SetLogInputSender(Action<string>? sender)
+    {
+        _sendLogInput = sender;
+        Dispatcher.Invoke(() =>
+        {
+            if (sender != null && _launchProfile is { } profile)
+                RunnerConsole.FocusInputFor(profile.Id);
+        });
+    }
+
+    private void RunnerGithub_Click(object sender, RoutedEventArgs e)
+    {
+        if (SelectedProfile is not { } profile) return;
+        var url = (profile.GitUrl ?? "").Trim();
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            LocBox.Show("No GitHub URL is set for this runner yet.", "GitHub", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (url.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            url = url[..^4];
+        try
+        {
+            AmericasLauncher.Services.ExternalLink.Open(url);
+        }
+        catch (Exception ex)
+        {
+            LocBox.Show("Could not open browser: " + ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+}
